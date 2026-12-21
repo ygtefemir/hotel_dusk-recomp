@@ -1,4 +1,9 @@
 /target/
 
-# Telifli oyun dosyaları
+# Copyrighted game files
 *.nds
+
+# Files extracted from the ROM and recompiled code
+/extracted/
+/generated/
+*.bin
