@@ -19,6 +19,7 @@ pub mod video;
 mod vram;
 
 pub use arm7::save::Save;
+pub use arm7::{SAMPLE_RATE, SoundOutput};
 pub use card::Card;
 pub use cpu::Cpu;
 pub use dispatch::call;

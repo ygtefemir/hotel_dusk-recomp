@@ -8,6 +8,7 @@ mod touch;
 
 use crate::Memory;
 use std::collections::{BTreeSet, VecDeque};
+pub use sound::{SAMPLE_RATE, SoundOutput};
 pub use touch::show_buttons;
 
 /// The game waits here until the ARM7 has set the bit of a channel, seen in
@@ -24,17 +25,26 @@ pub struct Arm7 {
     count : Option<u16>,
     /// Answers that did not fit into the queue yet.
     answers : VecDeque<u32>,
-    sound : sound::Sound,
+    /// Taken out while it works.
+    sound : Option<Box<sound::Sound>>,
     pub save : save::Save,
     /// What was already reported.
     seen : BTreeSet<String>,
 }
 
-/// Lets the ARM7 react to what happened since the last call.
+impl Arm7 {
+    /// Where the sound goes; without this nobody hears it.
+    pub fn set_sound_output(&mut self, output : SoundOutput) {
+        self.sound.get_or_insert_default().output = Some(output);
+    }
+}
+
+/// Lets the ARM7 react to what happened in the last screen line.
 pub fn run(mem : &mut Memory) {
     if mem.arm7.count != Some(0) {
         return start_up(mem);
     }
+    with_sound(mem, |sound, mem| sound.next_line(mem));
     loop {
         // New requests have to wait until the game has room for the answers
         while let Some(&answer) = mem.arm7.answers.front() {
@@ -82,9 +92,7 @@ fn handle(mem : &mut Memory, message : u32) {
     let (channel, flag, data) = (message & 0x1F, message >> 5 & 1, message >> 6);
     let reply = match (channel, flag) {
         (sound::CHANNEL, 0) => {
-            for command in sound::run_commands(mem, data) {
-                report(mem, format!("ses komutu {command:#04x}, çalınmıyor"));
-            }
+            with_sound(mem, |sound, mem| sound.receive(mem, data));
             Reply::Nothing
         }
         (clock::CHANNEL, 0) => clock::answer(mem, data, chrono::Local::now().naive_local()),
@@ -97,6 +105,16 @@ fn handle(mem : &mut Memory, message : u32) {
         Reply::Nothing => {}
         Reply::Unknown => report(mem, format!("kanal {channel:#04x} <- {data:#x} (5. bit {flag}), cevap yok")),
     }
+}
+
+/// The sound reads the memory it is a part of, so it is taken out meanwhile.
+fn with_sound(mem : &mut Memory, act : impl FnOnce(&mut sound::Sound, &mut Memory)) {
+    let mut sound = mem.arm7.sound.take().unwrap_or_default();
+    act(&mut sound, mem);
+    for missing in sound.missing() {
+        report(mem, format!("{missing} henüz yok"));
+    }
+    mem.arm7.sound = Some(sound);
 }
 
 /// Prints something about the ARM7 when it happens for the first time.
