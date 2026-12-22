@@ -230,6 +230,12 @@ impl Io {
         }
     }
 
+    /// Shows which buttons are pressed; the bits after the first ten are not
+    /// in this register.
+    pub fn show_buttons(&mut self, pressed : u16) {
+        self.set(KEYINPUT, !pressed & 0x3FF);
+    }
+
     /// The display capture is over.
     pub fn capture_done(&mut self) {
         self.set(DISPCAPCNT + 2, self.get(DISPCAPCNT + 2) & 0x7FFF);

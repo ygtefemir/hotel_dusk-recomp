@@ -1,7 +1,7 @@
 //! The two 2D engines, drawn line by line. Source: GBATEK, "DS Video" and the
 //! "LCD" chapters of the GBA for what both have in common.
 
-use crate::Memory;
+use crate::{Memory, arm7};
 use crate::io::{DISPCAPCNT, Io, POWCNT1};
 use crate::raster::{self, Pixel};
 use crate::vram::{Area, Vram};
@@ -12,15 +12,24 @@ pub const HEIGHT : usize = 192;
 /// Where the player touches the lower screen, in pixels.
 pub type Pen = Option<(u8, u8)>;
 
+/// What the player does.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Input {
+    pub pen : Pen,
+    /// A bit for each pressed button: in the order of KEYINPUT (GBATEK, "GBA
+    /// Keypad Input"), then X and Y.
+    pub buttons : u16,
+}
+
 /// Gets every finished picture, upper and lower screen with one 0x00RRGGBB
-/// value per pixel, and returns what the pen does.
-pub type Output = Box<dyn FnMut(&[Vec<u32>; 2]) -> Pen + Send>;
+/// value per pixel, and returns what the player does.
+pub type Output = Box<dyn FnMut(&[Vec<u32>; 2]) -> Input + Send>;
 
 /// Nothing is drawn as long as there is no output.
 pub struct Video {
     screens : [Vec<u32>; 2],
     pub output : Option<Output>,
-    pub pen : Pen,
+    pub input : Input,
     /// The picture of the 3D engine; empty before the first one.
     scene : Vec<Pixel>,
     /// DISPCAPCNT while the picture is being captured.
@@ -32,7 +41,7 @@ impl Default for Video {
         Video {
             screens : [vec![0; WIDTH * HEIGHT], vec![0; WIDTH * HEIGHT]],
             output : None,
-            pen : None,
+            input : Input::default(),
             scene : Vec::new(),
             capture : None,
         }
@@ -87,7 +96,9 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         }
         mem.io.advance_references();
     } else if line == HEIGHT {
-        mem.video.pen = output(&mem.video.screens);
+        mem.video.input = output(&mem.video.screens);
+        mem.io.show_buttons(mem.video.input.buttons);
+        arm7::show_buttons(mem);
     } else if line == SCENE_START {
         raster::check(mem.io.get(raster::DISP3DCNT), &mut mem.io.geometry);
         mem.video.scene = raster::draw(&mem.io, &mem.vram, &mem.io.geometry.ready);
@@ -810,7 +821,7 @@ mod tests {
         let copy = seen.clone();
         mem.video.output = Some(Box::new(move |screens| {
             copy.lock().unwrap().push([0, 1].map(|n| screens[n].iter().position(|color| *color == 0xFF0000)));
-            Some((1, 2))
+            Input { pen : Some((1, 2)), buttons : 0x401 }
         }));
         for power in [0x8000, 0] {
             mem.write16(POWCNT1, power);
@@ -818,7 +829,9 @@ mod tests {
         }
         let place = Some(5 * WIDTH + 252);
         assert_eq!(*seen.lock().unwrap(), [[None, place], [place, None]]);
-        assert_eq!(mem.video.pen, Some((1, 2)));
+        assert_eq!(mem.video.input.pen, Some((1, 2)));
+        // A in the register, X where the ARM7 leaves it
+        assert_eq!((mem.read16(0x0400_0130), mem.read16(0x027F_FFA8)), (0x3FE, 0x2800));
     }
 
     /// The 3D picture is background 0, mixed by its own alpha, and scrolls
@@ -833,7 +846,7 @@ mod tests {
         mem.video.scene[..3].copy_from_slice(&[pixel(31), pixel(15), pixel(0)]);
         mem.write8(0x0400_0242, 0x80);
         mem.write32(DISPCAPCNT, 0x8032_0010);
-        mem.video.output = Some(Box::new(|_| None));
+        mem.video.output = Some(Box::new(|_| Input::default()));
         line_started(&mut mem, 0);
         let half = 31 << 2 | 31 >> 4;
         assert_eq!(mem.video.screens[1][..3], [0xFF0000, half << 16 | half, 0x0000FF]);

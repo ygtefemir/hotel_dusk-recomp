@@ -1,10 +1,11 @@
-//! The window: both screens next to each other, and the mouse as the pen.
+//! The window: both screens next to each other, the mouse as the pen
+//! and the keyboard as the buttons.
 //!
 //! The console is held like a book, turned by 90 degrees: the upper screen is
 //! the left page and the touch screen the right one.
 
-use hd_runtime::video::{HEIGHT, Output, Pen, WIDTH};
-use minifb::{MouseButton, MouseMode, Scale, Window, WindowOptions};
+use hd_runtime::video::{HEIGHT, Input, Output, Pen, WIDTH};
+use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,16 +35,35 @@ fn pen(x : f32, y : f32) -> Pen {
     (screen == 1).then_some((x as u8, y as u8))
 }
 
+/// Keys and the buttons they press. GBATEK, "GBA Keypad Input"; X and Y come
+/// after those. A button for a direction is the one that points there while
+/// the console is held like a book.
+const KEYS : [(Key, u16); 13] = [
+    (Key::X, 1 << 0),          // A
+    (Key::Z, 1 << 1),          // B
+    (Key::LeftShift, 1 << 2),  // SELECT
+    (Key::RightShift, 1 << 2),
+    (Key::Enter, 1 << 3),      // START
+    (Key::Up, 1 << 4),         // right
+    (Key::Down, 1 << 5),       // left
+    (Key::Left, 1 << 6),       // up
+    (Key::Right, 1 << 7),      // down
+    (Key::W, 1 << 8),          // R
+    (Key::Q, 1 << 9),          // L
+    (Key::S, 1 << 10),         // X
+    (Key::A, 1 << 11),         // Y
+];
+
 /// Shared by the window and the game, which run in threads of their own.
 struct Shared {
     picture : Vec<u32>,
-    pen : Pen,
+    input : Input,
 }
 
 /// Opens the window and runs `game` with the output for its pictures. Ends
 /// the program when the window is closed.
 pub fn run(game : impl FnOnce(Output) -> Result<(), String> + Send + 'static) -> Result<(), String> {
-    let shared = Arc::new(Mutex::new(Shared { picture : vec![0; BOOK_WIDTH * BOOK_HEIGHT], pen : None }));
+    let shared = Arc::new(Mutex::new(Shared { picture : vec![0; BOOK_WIDTH * BOOK_HEIGHT], input : Input::default() }));
     let output = output(shared.clone());
     let options = WindowOptions { scale : Scale::X2, ..WindowOptions::default() };
     let mut window =
@@ -53,9 +73,11 @@ pub fn run(game : impl FnOnce(Output) -> Result<(), String> + Send + 'static) ->
 
     while window.is_open() && !game.is_finished() {
         let touched = window.get_mouse_pos(MouseMode::Discard).filter(|_| window.get_mouse_down(MouseButton::Left));
+        let pressed = KEYS.iter().filter(|(key, _)| window.is_key_down(*key));
+        let buttons = pressed.fold(0, |all, (_, button)| all | button);
         let picture = {
             let mut shared = shared.lock().unwrap();
-            shared.pen = touched.and_then(|(x, y)| pen(x, y));
+            shared.input = Input { pen : touched.and_then(|(x, y)| pen(x, y)), buttons };
             shared.picture.clone()
         };
         window.update_with_buffer(&picture, BOOK_WIDTH, BOOK_HEIGHT).map_err(|e| e.to_string())?;
@@ -80,7 +102,7 @@ fn output(shared : Arc<Mutex<Shared>>) -> Output {
         }
         let mut shared = shared.lock().unwrap();
         shared.picture = picture;
-        shared.pen
+        shared.input
     })
 }
 
@@ -92,7 +114,7 @@ pub fn save_picture(path : String, frame : u32) -> Output {
         if count == frame && let Err(error) = std::fs::write(&path, bmp(&book(screens))) {
             eprintln!("{path} yazılamadı: {error}");
         }
-        None
+        Input::default()
     })
 }
 
@@ -128,14 +150,15 @@ mod tests {
         assert_eq!([pen(191.9, 10.0), pen(-1.0, 10.0), pen(384.0, 10.0), pen(200.0, 256.0)], [None; 4]);
     }
 
-    /// The game waits for the speed of the console, and gets the pen back.
+    /// The game waits for the speed of the console, and gets the input.
     #[test]
     fn output_keeps_the_speed() {
-        let shared = Arc::new(Mutex::new(Shared { picture : Vec::new(), pen : Some((3, 4)) }));
+        let input = Input { pen : Some((3, 4)), buttons : 5 };
+        let shared = Arc::new(Mutex::new(Shared { picture : Vec::new(), input }));
         let mut output = output(shared.clone());
         let screens = [vec![1; WIDTH * HEIGHT], vec![2; WIDTH * HEIGHT]];
         let start = Instant::now();
-        assert!((0..6).all(|_| output(&screens) == Some((3, 4))));
+        assert!((0..6).all(|_| output(&screens) == input));
         assert!(start.elapsed() >= 5 * FRAME_TIME);
         assert_eq!(shared.lock().unwrap().picture[191..193], [1, 2]);
     }

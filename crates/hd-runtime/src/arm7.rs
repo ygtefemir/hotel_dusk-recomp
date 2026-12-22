@@ -8,6 +8,7 @@ mod touch;
 
 use crate::Memory;
 use std::collections::{BTreeSet, VecDeque};
+pub use touch::show_buttons;
 
 /// The game waits here until the ARM7 has set the bit of a channel, seen in
 /// the function at 0x020c77f4.
@@ -59,7 +60,7 @@ fn start_up(mem : &mut Memory) {
     mem.io.sync_to_arm9(count);
     if count == 0 {
         mem.write32(LISTENING, u32::MAX);
-        touch::release_buttons(mem);
+        touch::show_buttons(mem);
     }
 }
 
