@@ -1,11 +1,14 @@
+mod extract;
+
 use hd_rom::{Header, Overlay};
 use std::ops::Range;
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("kullanım: hd-recomp <rom.nds> [aranan dosya adı]");
+        eprintln!("kullanım: hd-recomp <rom.nds> [aranan dosya adı | --extract]");
         return ExitCode::FAILURE;
     };
     let query = args.next().map(|q| q.to_string_lossy().into_owned());
@@ -27,19 +30,32 @@ fn main() -> ExitCode {
     }
 }
 
-/// With a query, lists matching files; without one, prints the ROM summary.
-fn run(rom: &[u8], query: Option<&str>) -> Result<(), &'static str> {
+/// `--extract` writes the decompressed code, any other query lists matching
+/// files, and no query prints the ROM summary.
+fn run(rom: &[u8], query: Option<&str>) -> Result<(), String> {
     let header = hd_rom::init(rom).ok_or("dosya header için çok kısa")?;
     let files = hd_rom::files(rom, &header).ok_or("FAT okunamadı")?;
     let names = hd_rom::file_names(rom, &header).ok_or("FNT okunamadı")?;
 
-    if let Some(query) = query {
-        print_matches(&files, &names, query);
-        return Ok(());
+    let overlays = hd_rom::overlays(rom, &header).ok_or("overlay tablosu okunamadı")?;
+
+    match query {
+        Some("--extract") => {
+            return extract::extract(rom, &header, &overlays, &files, Path::new("extracted"));
+        }
+        Some(query) => {
+            print_matches(&files, &names, query);
+            return Ok(());
+        }
+        None => {}
     }
 
-    let overlays = hd_rom::overlays(rom, &header).ok_or("overlay tablosu okunamadı")?;
     print_header(&header);
+    match hd_rom::arm9_compressed_end(rom, &header) {
+        Some(0) => println!("ARM9 sıkıştırılmış hayır"),
+        Some(end) => println!("ARM9 sıkıştırılmış evet, bitişi {end:#010x}"),
+        None => println!("ARM9 sıkıştırılmış bilinmiyor (bilgi bloğu bulunamadı)"),
+    }
     println!("\n{} dosya, {} tanesi adlı", files.len(), names.len());
     print_overlays(&overlays, &files);
     Ok(())

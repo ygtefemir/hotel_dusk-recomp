@@ -1,5 +1,7 @@
 //! NDS ROM reader: locates the parts of a ROM without interpreting their contents.
 
+pub mod lzrev;
+
 use std::ops::Range;
 
 pub struct Header {
@@ -36,6 +38,9 @@ pub struct Overlay {
 
 const OVERLAY_ENTRY_SIZE : usize = 0x20;
 const FAT_ENTRY_SIZE : usize = 8;
+
+/// Marker the DS SDK places in the ARM9 footer and in the build info block.
+const NITROCODE : u32 = 0xDEC00621;
 
 
 fn getter(index : usize, from : &[u8]) -> Option<u32>{
@@ -119,6 +124,28 @@ pub fn file_names(rom : &[u8], header : &Header) -> Option<Vec<(u16, String)>>{
     }
     names.sort();
     Some(names)
+}
+
+/// The ARM9 binary exactly as stored in the ROM, possibly compressed.
+pub fn arm9<'a>(rom : &'a [u8], header : &Header) -> Option<&'a [u8]>{
+    table(rom, header.rom_offset, header.size)
+}
+
+/// RAM address where the compressed ARM9 code ends, 0 if it is not compressed.
+/// Returns `None` if the build info block cannot be found.
+///
+/// Layout from ds-rom: `raw/arm9_footer.rs` and `raw/build_info.rs`.
+pub fn arm9_compressed_end(rom : &[u8], header : &Header) -> Option<u32>{
+    // The footer sits right after the binary and is not counted in its size
+    let footer = rom.get(header.rom_offset as usize + header.size as usize..)?;
+    if getter(0,footer)? != NITROCODE {
+        return None;
+    }
+    let build_info = arm9(rom, header)?.get(getter(4,footer)? as usize..)?;
+    if getter(0x1C,build_info)? != NITROCODE {
+        return None;
+    }
+    getter(0x14,build_info)
 }
 
 /// Reads the ARM9 overlay table. Returns `None` if it is truncated or malformed.
@@ -206,6 +233,25 @@ mod tests {
         assert_eq!(header.file_offset(0x020014FF), Some(0x44FF)); // last byte
         assert_eq!(header.file_offset(0x02001500), None); // one past the end
         assert_eq!(header.file_offset(0x02000FFF), None); // one before the start
+    }
+
+    #[test]
+    fn arm9_compressed_end_needs_both_markers() {
+        let mut header = sample_header();
+        header.rom_offset = 0x10;
+        header.size = 0x40;
+        let mut rom = vec![0u8; 0x60];
+        rom[0x50..0x54].copy_from_slice(&NITROCODE.to_le_bytes()); // footer marker
+        rom[0x54] = 0x08; // build info at ARM9 + 0x08
+        rom[0x2C..0x30].copy_from_slice(&[0x40, 0x10, 0x00, 0x02]);
+        rom[0x34..0x38].copy_from_slice(&NITROCODE.to_le_bytes()); // build info marker
+        assert_eq!(arm9_compressed_end(&rom, &header), Some(0x02001040));
+
+        for marker in [0x50, 0x34] {
+            let mut broken = rom.clone();
+            broken[marker] = 0;
+            assert_eq!(arm9_compressed_end(&broken, &header), None);
+        }
     }
 
     #[test]
