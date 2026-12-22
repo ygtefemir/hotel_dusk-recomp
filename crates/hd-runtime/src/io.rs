@@ -2,22 +2,46 @@
 //! remember what was written, and their first use is reported.
 
 use crate::report::current_function;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 const BASE : u32 = 0x0400_0000;
 const SIZE : usize = 0x2000;
 
 const DISPSTAT : u32 = BASE + 0x04;
 const VCOUNT : u32 = BASE + 0x06;
+const IPCSYNC : u32 = BASE + 0x180;
+const IPCFIFOCNT : u32 = BASE + 0x184;
+const IPCFIFOSEND : u32 = BASE + 0x188;
+const EXMEMCNT : u32 = BASE + 0x204;
 const IME : u32 = BASE + 0x208;
 const IE : u32 = BASE + 0x210;
 const IF : u32 = BASE + 0x214;
 
+const IPCFIFORECV : u32 = BASE + 0x10_0000;
+
 const LINES : u16 = 263;
 const VBLANK_START : u16 = 192;
 
+/// Words that fit into each message queue.
+const FIFO_SIZE : usize = 16;
+// Bits of IPCFIFOCNT
+const SEND_EMPTY : u16 = 1;
+const SEND_FULL : u16 = 1 << 1;
+const SEND_EMPTY_IRQ : u16 = 1 << 2;
+const SEND_CLEAR : u32 = 1 << 3;
+const RECV_EMPTY : u16 = 1 << 8;
+const RECV_FULL : u16 = 1 << 9;
+const RECV_IRQ : u16 = 1 << 10;
+const FIFO_ERROR : u16 = 1 << 14;
+const FIFO_ENABLE : u16 = 1 << 15;
+
 pub struct Io {
     registers : Vec<u8>,
+    /// Messages between the CPUs that were not read yet.
+    to_arm7 : VecDeque<u32>,
+    to_arm9 : VecDeque<u32>,
+    /// What the ARM9 reads again when `to_arm9` is empty.
+    last_received : u32,
     /// Registers that were already reported, with whether it was a write.
     seen : BTreeSet<(u32, bool)>,
     /// Report the first use of unknown registers.
@@ -29,7 +53,18 @@ pub struct Io {
 
 impl Default for Io {
     fn default() -> Io {
-        Io { registers : vec![0; SIZE], seen : BTreeSet::new(), verbose : false, frame : 0, frame_limit : None }
+        let mut io = Io {
+            registers : vec![0; SIZE],
+            to_arm7 : VecDeque::new(),
+            to_arm9 : VecDeque::new(),
+            last_received : 0,
+            seen : BTreeSet::new(),
+            verbose : false,
+            frame : 0,
+            frame_limit : None,
+        };
+        io.update_fifo(|_| {});
+        io
     }
 }
 
@@ -51,6 +86,9 @@ impl Io {
 
     /// `size` is 1, 2 or 4 bytes and `addr` a multiple of it.
     pub fn read(&mut self, addr : u32, size : u32) -> u32 {
+        if addr == IPCFIFORECV {
+            return self.receive();
+        }
         let at = (addr - BASE) as usize;
         let bytes = self.registers.get(at..at + size as usize).unwrap_or(&[]);
         let value = bytes.iter().rev().fold(0, |value, &byte| value << 8 | byte as u32);
@@ -60,6 +98,11 @@ impl Io {
 
     pub fn write(&mut self, addr : u32, size : u32, value : u32) {
         self.report(addr, size, true, value);
+        match addr & !3 {
+            IPCSYNC | IPCFIFOCNT => return self.write_ipc(addr, size, value),
+            IPCFIFOSEND => return self.send(value),
+            _ => {}
+        }
         for (at, byte) in (addr..).zip(value.to_le_bytes()).take(size as usize) {
             let Some(old) = self.registers.get_mut((at - BASE) as usize) else {
                 continue;
@@ -71,6 +114,115 @@ impl Io {
                 _ => byte,
             };
         }
+    }
+
+    /// IPCSYNC and IPCFIFOCNT, whose bits have different rules. The other half
+    /// of both words is unused.
+    fn write_ipc(&mut self, addr : u32, size : u32, value : u32) {
+        let shift = addr % 4 * 8;
+        let written = u32::MAX >> (32 - size * 8) << shift;
+        let value = value << shift;
+        let register = addr & !3;
+        let writable : u16 = if register == IPCSYNC { 0x4F00 } else { SEND_EMPTY_IRQ | RECV_IRQ | FIFO_ENABLE };
+        let changed = writable & written as u16;
+        self.update_fifo(|io| {
+            io.set(register, io.get(register) & !changed | value as u16 & changed);
+            if register == IPCFIFOCNT {
+                if value & SEND_CLEAR != 0 {
+                    io.to_arm7.clear();
+                }
+                if value as u16 & FIFO_ERROR != 0 {
+                    io.set(register, io.get(register) & !FIFO_ERROR); // writing 1 acknowledges
+                }
+            }
+        });
+    }
+
+    /// Runs `change`, then brings the status bits up to date. An interrupt is
+    /// requested only at the moment its condition becomes true.
+    fn update_fifo(&mut self, change : impl FnOnce(&mut Io)) {
+        let conditions = |io : &Io| {
+            let control = io.get(IPCFIFOCNT);
+            let send = control & SEND_EMPTY_IRQ != 0 && io.to_arm7.is_empty();
+            let receive = control & RECV_IRQ != 0 && !io.to_arm9.is_empty();
+            [(17, send), (18, receive)]
+        };
+        let before = conditions(self);
+        change(self);
+        for ((bit, now), (_, before)) in conditions(self).into_iter().zip(before) {
+            if now && !before {
+                self.request_interrupt(bit);
+            }
+        }
+
+        let bit = |bit : u16, on : bool| if on { bit } else { 0 };
+        let status = bit(SEND_EMPTY, self.to_arm7.is_empty())
+            | bit(SEND_FULL, self.to_arm7.len() == FIFO_SIZE)
+            | bit(RECV_EMPTY, self.to_arm9.is_empty())
+            | bit(RECV_FULL, self.to_arm9.len() == FIFO_SIZE);
+        let others = self.get(IPCFIFOCNT) & !(SEND_EMPTY | SEND_FULL | RECV_EMPTY | RECV_FULL);
+        self.set(IPCFIFOCNT, others | status);
+    }
+
+    fn fifo_error(&mut self) {
+        self.set(IPCFIFOCNT, self.get(IPCFIFOCNT) | FIFO_ERROR);
+    }
+
+    /// The ARM9 sends a message; ignored while the queues are switched off.
+    fn send(&mut self, message : u32) {
+        if self.get(IPCFIFOCNT) & FIFO_ENABLE == 0 {
+            return;
+        }
+        if self.to_arm7.len() == FIFO_SIZE {
+            return self.fifo_error();
+        }
+        self.update_fifo(|io| io.to_arm7.push_back(message));
+    }
+
+    /// The ARM9 takes a message; it stays while the queues are switched off.
+    fn receive(&mut self) -> u32 {
+        if self.get(IPCFIFOCNT) & FIFO_ENABLE == 0 {
+            return self.to_arm9.front().copied().unwrap_or(self.last_received);
+        }
+        match self.to_arm9.front() {
+            Some(&message) => {
+                self.last_received = message;
+                self.update_fifo(|io| _ = io.to_arm9.pop_front());
+            }
+            None => self.fifo_error(),
+        }
+        self.last_received
+    }
+
+    /// What the ARM9 shows the ARM7 in IPCSYNC, 0-15.
+    pub fn sync_from_arm9(&self) -> u16 {
+        self.get(IPCSYNC) >> 8 & 0xF
+    }
+
+    /// Sets what the ARM9 sees from the ARM7 in IPCSYNC, 0-15.
+    pub fn sync_to_arm9(&mut self, value : u16) {
+        self.set(IPCSYNC, self.get(IPCSYNC) & !0xF | value & 0xF);
+    }
+
+    /// The ARM7 takes the next message of the ARM9.
+    pub fn take_message(&mut self) -> Option<u32> {
+        let message = self.to_arm7.front().copied()?;
+        self.update_fifo(|io| _ = io.to_arm7.pop_front());
+        Some(message)
+    }
+
+    /// The ARM7 sends a message; false if there is no room for it.
+    pub fn post_message(&mut self, message : u32) -> bool {
+        let room = self.to_arm9.len() < FIFO_SIZE;
+        if room {
+            self.update_fifo(|io| io.to_arm9.push_back(message));
+        }
+        room
+    }
+
+    /// Whether the GBA slot belongs to the ARM7 at the moment.
+    pub fn gba_slot_is_arm7(&self) -> bool {
+        self.get(EXMEMCNT) & 0x80 != 0
     }
 
     /// One more line of the screen is done. GBATEK, "LCD I/O Interrupts and
@@ -99,7 +251,7 @@ impl Io {
     }
 
     fn report(&mut self, addr : u32, size : u32, write : bool, value : u32) {
-        let known = matches!(addr & !3, DISPSTAT | IME | IE | IF);
+        let known = matches!(addr & !3, DISPSTAT | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | IME | IE | IF);
         if known || !self.verbose || !self.seen.insert((addr, write)) {
             return;
         }
@@ -128,6 +280,62 @@ mod tests {
         assert_eq!(io.read(IF, 4), 1);
         io.write(IF, 4, 1);
         assert_eq!(io.read(IF, 4), 0);
+    }
+
+    /// Messages arrive in order in both directions, and the status bits follow.
+    #[test]
+    fn fifo_order_and_status() {
+        let mut io = Io::default();
+        io.write(IPCFIFOSEND, 4, 1); // ignored, still switched off
+        assert_eq!((io.read(IPCFIFOCNT, 2), io.take_message()), (0x0101, None));
+
+        io.write(IPCFIFOCNT, 2, 0x8000);
+        (0..16).for_each(|n| io.write(IPCFIFOSEND, 4, n));
+        assert_eq!(io.read(IPCFIFOCNT, 2), 0x8102);
+        io.write(IPCFIFOSEND, 4, 99); // no room
+        assert_eq!(io.read(IPCFIFOCNT, 2), 0xC102);
+        io.write(IPCFIFOCNT, 2, 0xC000);
+        assert_eq!(io.read(IPCFIFOCNT, 2), 0x8102);
+        assert_eq!((io.take_message(), io.take_message()), (Some(0), Some(1)));
+        io.write(IPCFIFOCNT, 2, 0x8008);
+        assert_eq!((io.read(IPCFIFOCNT, 2), io.take_message()), (0x8101, None));
+
+        assert!((0..16).all(|n| io.post_message(n)) && !io.post_message(99));
+        assert_eq!(io.read(IPCFIFOCNT, 2), 0x8201);
+        assert!((0..16).all(|n| io.read(IPCFIFORECV, 4) == n));
+        assert_eq!((io.read(IPCFIFORECV, 4), io.read(IPCFIFOCNT, 2)), (15, 0xC101));
+    }
+
+    /// An acknowledged queue interrupt comes back only after its condition was
+    /// false in between.
+    #[test]
+    fn fifo_interrupts_are_edge_triggered() {
+        let mut io = Io::default();
+        io.write(IPCFIFOCNT, 2, 0x8404);
+        assert_eq!(io.read(IF, 4), 1 << 17);
+        io.write(IF, 4, 1 << 17);
+        io.post_message(1);
+        assert_eq!(io.read(IF, 4), 1 << 18);
+        io.write(IF, 4, 1 << 18);
+        io.post_message(2);
+        io.read(IPCFIFORECV, 4);
+        assert_eq!(io.read(IF, 4), 0);
+        io.read(IPCFIFORECV, 4);
+        io.post_message(3);
+        assert_eq!(io.read(IF, 4), 1 << 18);
+    }
+
+    /// Writing one byte leaves the other byte of a register alone.
+    #[test]
+    fn ipc_byte_writes() {
+        let mut io = Io::default();
+        io.sync_to_arm9(5);
+        io.write(IPCSYNC + 1, 1, 0x43);
+        io.write(IPCSYNC, 1, 0xFF);
+        assert_eq!((io.read(IPCSYNC, 2), io.sync_from_arm9()), (0x4305, 3));
+        io.write(IPCFIFOCNT + 1, 1, 0x84);
+        io.write(IPCFIFOCNT, 1, 0x04);
+        assert_eq!(io.read(IPCFIFOCNT, 2), 0x8505);
     }
 
     /// The compare line has 9 bits, split over DISPSTAT.

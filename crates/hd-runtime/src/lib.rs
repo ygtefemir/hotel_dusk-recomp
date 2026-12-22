@@ -1,5 +1,6 @@
 //! Runs the generated C code: CPU state, memory, hardware and calls by address.
 
+mod arm7;
 mod cpu;
 mod dispatch;
 mod io;

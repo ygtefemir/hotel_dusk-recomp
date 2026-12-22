@@ -1,4 +1,6 @@
+use crate::arm7::Arm7;
 use crate::io::Io;
+use std::collections::BTreeMap;
 
 const ITCM_SIZE : usize = 0x8000;
 const DTCM_SIZE : usize = 0x4000;
@@ -20,6 +22,8 @@ pub struct Memory {
     pub dtcm_base : Option<u32>,
     /// CP15 control register, only remembered.
     pub cp15_control : u32,
+    /// CP15 protection registers by (CRn, CRm, op2), only remembered.
+    pub cp15_protection : BTreeMap<(u32, u32, u32), u32>,
     ram : Vec<u8>,
     wram : Vec<u8>,
     palette : Vec<u8>,
@@ -28,6 +32,7 @@ pub struct Memory {
     /// assigns to them.
     vram : Vec<u8>,
     pub io : Io,
+    pub arm7 : Arm7,
     /// Ids of the overlays whose code is in memory right now.
     pub overlays : Vec<u32>,
 }
@@ -39,12 +44,14 @@ impl Default for Memory {
             dtcm : vec![0; DTCM_SIZE],
             dtcm_base : None,
             cp15_control : 0x78,
+            cp15_protection : BTreeMap::new(),
             ram : vec![0; RAM_SIZE],
             wram : vec![0; WRAM_SIZE],
             palette : vec![0; PALETTE_SIZE],
             oam : vec![0; OAM_SIZE],
             vram : vec![0; VRAM_SIZE],
             io : Io::default(),
+            arm7 : Arm7::default(),
             overlays : Vec::new(),
         }
     }
@@ -72,27 +79,63 @@ impl Memory {
     }
 
     pub fn read8(&mut self, addr : u32) -> u8 {
-        if addr >> 24 == 4 { self.io.read(addr, 1) as u8 } else { self.at::<1>(addr)[0] }
+        match addr >> 24 {
+            4 => self.io.read(addr, 1) as u8,
+            8..=10 => self.gba_slot(addr).to_le_bytes()[addr as usize % 2],
+            _ => self.at::<1>(addr)[0],
+        }
     }
 
     pub fn read16(&mut self, addr : u32) -> u16 {
-        if addr >> 24 == 4 { self.io.read(addr, 2) as u16 } else { u16::from_le_bytes(*self.at(addr)) }
+        match addr >> 24 {
+            4 => self.io.read(addr, 2) as u16,
+            8..=10 => self.gba_slot(addr),
+            _ => u16::from_le_bytes(*self.at(addr)),
+        }
     }
 
     pub fn read32(&mut self, addr : u32) -> u32 {
-        if addr >> 24 == 4 { self.io.read(addr, 4) } else { u32::from_le_bytes(*self.at(addr)) }
+        match addr >> 24 {
+            4 => self.io.read(addr, 4),
+            8..=10 => (self.gba_slot(addr + 2) as u32) << 16 | self.gba_slot(addr) as u32,
+            _ => u32::from_le_bytes(*self.at(addr)),
+        }
     }
 
     pub fn write8(&mut self, addr : u32, value : u8) {
-        if addr >> 24 == 4 { self.io.write(addr, 1, value as u32) } else { *self.at(addr) = [value] }
+        match addr >> 24 {
+            4 => self.io.write(addr, 1, value as u32),
+            8..=10 => {} // nothing in the GBA slot
+            _ => *self.at(addr) = [value],
+        }
     }
 
     pub fn write16(&mut self, addr : u32, value : u16) {
-        if addr >> 24 == 4 { self.io.write(addr, 2, value as u32) } else { *self.at(addr) = value.to_le_bytes() }
+        match addr >> 24 {
+            4 => self.io.write(addr, 2, value as u32),
+            8..=10 => {}
+            _ => *self.at(addr) = value.to_le_bytes(),
+        }
     }
 
     pub fn write32(&mut self, addr : u32, value : u32) {
-        if addr >> 24 == 4 { self.io.write(addr, 4, value) } else { *self.at(addr) = value.to_le_bytes() }
+        match addr >> 24 {
+            4 => self.io.write(addr, 4, value),
+            8..=10 => {}
+            _ => *self.at(addr) = value.to_le_bytes(),
+        }
+    }
+
+    /// The halfword at `addr` in the empty GBA slot: the ROM area shows the
+    /// lower address bits, the RAM area only ones. The CPU that does not own
+    /// the slot sees zeros. Source: GBATEK, "DS Memory Control - Cartridges
+    /// and Main RAM".
+    fn gba_slot(&self, addr : u32) -> u16 {
+        match addr >> 24 {
+            _ if self.io.gba_slot_is_arm7() => 0,
+            10 => 0xFFFF,
+            _ => (addr / 2) as u16,
+        }
     }
 
     /// Copies `bytes` to `addr`, for loading code and data.
@@ -177,5 +220,16 @@ mod tests {
         mem.write32(0x027E_0000, 6);
         mem.dtcm_base = None;
         assert_eq!(mem.read32(0x027E_0000), 5);
+    }
+
+    /// The empty GBA slot shows address bits, or zeros if the ARM7 owns it.
+    #[test]
+    fn empty_gba_slot() {
+        let mut mem = Memory::default();
+        mem.write16(0x0800_00B2, 7);
+        assert_eq!((mem.read16(0x0800_00B2), mem.read32(0x0800_00B0)), (0x59, 0x0059_0058));
+        assert_eq!((mem.read8(0x0800_0203), mem.read8(0x0A00_0000)), (1, 0xFF));
+        mem.write16(0x0400_0204, 0x80);
+        assert_eq!(mem.read32(0x0800_00B0), 0);
     }
 }
