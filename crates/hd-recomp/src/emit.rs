@@ -1,0 +1,277 @@
+//! Turns decoded functions into C source.
+//!
+//! Every instruction becomes its own block of C. Anything not handled here is
+//! an error: a silently skipped instruction would be very hard to find later.
+
+use crate::function::Function;
+use hd_arm::*;
+use std::collections::BTreeSet;
+use std::fmt::Write;
+
+const PC: Reg = Reg(15);
+const LR: Reg = Reg(14);
+const SP: Reg = Reg(13);
+
+/// Emits `function`, which starts at `entry`, as a C function called `name`.
+/// `callee` gives the C name of the function at an address, if that function
+/// is translated too.
+pub fn emit(
+    name: &str,
+    entry: u32,
+    function: &Function,
+    callee: impl Fn(u32) -> Option<String>,
+) -> Result<String, String> {
+    let mut targets: BTreeSet<u32> = function
+        .values()
+        .filter_map(|instr| match instr.op {
+            Op::Branch { link: false, target } => Some(target),
+            _ => None,
+        })
+        .collect();
+
+    let mut out = format!("void {name}(Cpu *cpu, Memory *mem) {{\n");
+    let _ = writeln!(out, "    (void)mem;");
+    // Code is laid out by address, and a loop may lie before the entry
+    if function.keys().next() != Some(&entry) {
+        targets.insert(entry);
+        let _ = writeln!(out, "    goto L_{entry:08x};");
+    }
+    for (&addr, instr) in function {
+        if targets.contains(&addr) {
+            let _ = writeln!(out, "L_{addr:08x}:");
+        }
+        let body = body(addr, &instr.op, &callee).map_err(|e| format!("{addr:#010x}  {instr}: {e}"))?;
+        let _ = writeln!(out, "    /* {addr:08x}  {instr} */");
+        let _ = match condition(instr.cond) {
+            Some(cond) => writeln!(out, "    if ({cond}) {{ {body} }}"),
+            None => writeln!(out, "    {{ {body} }}"),
+        };
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
+/// C expression for a condition; `None` means always.
+fn condition(cond: Cond) -> Option<&'static str> {
+    Some(match cond {
+        Cond::Eq => "cpu->z",
+        Cond::Ne => "!cpu->z",
+        Cond::Cs => "cpu->c",
+        Cond::Cc => "!cpu->c",
+        Cond::Mi => "cpu->n",
+        Cond::Pl => "!cpu->n",
+        Cond::Vs => "cpu->v",
+        Cond::Vc => "!cpu->v",
+        Cond::Hi => "cpu->c && !cpu->z",
+        Cond::Ls => "!cpu->c || cpu->z",
+        Cond::Ge => "cpu->n == cpu->v",
+        Cond::Lt => "cpu->n != cpu->v",
+        Cond::Gt => "!cpu->z && cpu->n == cpu->v",
+        Cond::Le => "cpu->z || cpu->n != cpu->v",
+        Cond::Al => return None,
+    })
+}
+
+/// Value of a register; reading PC gives the constant `pc`.
+fn read(reg: Reg, pc: u32) -> String {
+    if reg == PC { format!("{pc:#x}u") } else { format!("cpu->r[{}]", reg.0) }
+}
+
+fn body(addr: u32, op: &Op, callee: &impl Fn(u32) -> Option<String>) -> Result<String, String> {
+    match *op {
+        Op::Alu { op, set_flags, rd, rn, operand } => alu(addr, op, set_flags, rd, rn, operand),
+        Op::Load { width, user: false, rd, addr: at } => load(addr, width, rd, at),
+        Op::Store { width, user: false, rd, addr: at } => store(addr, width, rd, at),
+        Op::Block { load, base, regs, add, before, writeback, user: false } => {
+            block(load, base, regs, add, before, writeback)
+        }
+        Op::Branch { link: false, target } => Ok(format!("goto L_{target:08x};")),
+        Op::Branch { link: true, target } => {
+            let name = callee(target).ok_or_else(|| format!("{target:#010x} henüz çevrilmedi"))?;
+            Ok(format!("cpu->r[14] = {:#x}u; {name}(cpu, mem);", addr + 4))
+        }
+        Op::BranchReg { link: false, rm: LR } => Ok(RETURN.to_string()),
+        _ => Err("bu komut henüz desteklenmiyor".to_string()),
+    }
+}
+
+/// R15 keeps the return address so that callers can check it.
+const RETURN: &str = "cpu->r[15] = cpu->r[14]; return;";
+
+/// Value of a register after a fixed shift, and the carry it produces.
+fn shifted(rm: &str, shift: Shift) -> Result<(String, String), String> {
+    let carry = |bit: u8| format!("{rm} >> {bit} & 1");
+    Ok(match shift {
+        Shift::Imm(ShiftKind::Lsl, 0) => (rm.to_string(), "cpu->c".to_string()),
+        Shift::Imm(ShiftKind::Lsl, n) => (format!("{rm} << {n}"), carry(32 - n)),
+        Shift::Imm(ShiftKind::Lsr, 32) => ("0".to_string(), carry(31)),
+        Shift::Imm(ShiftKind::Lsr, n) => (format!("{rm} >> {n}"), carry(n - 1)),
+        Shift::Imm(ShiftKind::Asr, n) => (format!("asr({rm}, {n})"), carry(n - 1)),
+        Shift::Imm(ShiftKind::Ror, n) => (format!("ror({rm}, {n})"), carry(n - 1)),
+        Shift::Rrx => (format!("(uint32_t)cpu->c << 31 | {rm} >> 1"), carry(0)),
+        Shift::Reg(..) => return Err("adreste register'la kaydırma olamaz".to_string()),
+    })
+}
+
+fn alu(addr: u32, op: AluOp, set_flags: bool, rd: Reg, rn: Reg, operand: Operand) -> Result<String, String> {
+    if rd == PC && !op.is_compare() {
+        let lr = Operand::Reg(LR, Shift::Imm(ShiftKind::Lsl, 0));
+        return if op == AluOp::Mov && !set_flags && operand == lr {
+            Ok(RETURN.to_string())
+        } else {
+            Err("hesaplanan atlama henüz desteklenmiyor".to_string())
+        };
+    }
+    // PC reads 4 bytes further ahead when a register supplies the shift amount
+    let by_reg = matches!(operand, Operand::Reg(_, Shift::Reg(..)));
+    let pc = addr + if by_reg { 12 } else { 8 };
+
+    // Subtraction is addition of the inverted operand plus carry
+    let (result, arithmetic) = match op {
+        AluOp::And | AluOp::Tst => ("a & b", None),
+        AluOp::Eor | AluOp::Teq => ("a ^ b", None),
+        AluOp::Orr => ("a | b", None),
+        AluOp::Bic => ("a & ~b", None),
+        AluOp::Mov => ("b", None),
+        AluOp::Mvn => ("~b", None),
+        AluOp::Add | AluOp::Cmn => ("a + b", Some("a, b, 0")),
+        AluOp::Adc => ("a + b + cpu->c", Some("a, b, cpu->c")),
+        AluOp::Sub | AluOp::Cmp => ("a - b", Some("a, ~b, 1")),
+        AluOp::Sbc => ("a - b - !cpu->c", Some("a, ~b, cpu->c")),
+        AluOp::Rsb => ("b - a", Some("b, ~a, 1")),
+        AluOp::Rsc => ("b - a - !cpu->c", Some("b, ~a, cpu->c")),
+    };
+    // Only logical operations take the carry flag from the shifter
+    let logical_flags = set_flags && arithmetic.is_none();
+
+    let mut c = String::new();
+    if !matches!(op, AluOp::Mov | AluOp::Mvn) {
+        let _ = write!(c, "uint32_t a = {}; ", read(rn, pc));
+    }
+    match operand {
+        Operand::Imm { value, rotate } => {
+            let _ = write!(c, "uint32_t b = {value:#x}u; ");
+            if logical_flags {
+                let carry = if rotate == 0 { "cpu->c".to_string() } else { (value >> 31).to_string() };
+                let _ = write!(c, "uint8_t shift_c = {carry}; ");
+            }
+        }
+        Operand::Reg(rm, Shift::Reg(kind, rs)) => {
+            let kind = format!("{kind:?}").to_lowercase();
+            let _ = write!(
+                c,
+                "uint8_t shift_c = cpu->c; uint32_t b = {kind}_reg({}, {} & 0xff, &shift_c); ",
+                read(rm, pc),
+                read(rs, pc)
+            );
+        }
+        Operand::Reg(rm, shift) => {
+            let (value, carry) = shifted(&read(rm, pc), shift)?;
+            let _ = write!(c, "uint32_t b = {value}; ");
+            if logical_flags {
+                let _ = write!(c, "uint8_t shift_c = {carry}; ");
+            }
+        }
+    }
+
+    match (set_flags, arithmetic) {
+        (true, Some(args)) => {
+            let _ = write!(c, "uint32_t res = add_flags(cpu, {args}); ");
+        }
+        (true, None) => {
+            let _ = write!(c, "uint32_t res = {result}; set_nz(cpu, res); cpu->c = shift_c; ");
+        }
+        (false, _) => {
+            let _ = write!(c, "uint32_t res = {result}; ");
+        }
+    }
+    if op.is_compare() {
+        c.push_str("(void)res;");
+    } else {
+        let _ = write!(c, "cpu->r[{}] = res;", rd.0);
+    }
+    Ok(c)
+}
+
+/// Declares `addr`, the address to access, and returns the base update.
+fn address(at: u32, address: Address) -> Result<(String, String), String> {
+    let pc = at + 8;
+    let base = read(address.base, pc);
+    let offset = match address.offset {
+        Offset::Imm(value) => format!("{value:#x}u"),
+        Offset::Reg(rm, shift) => shifted(&read(rm, pc), shift)?.0,
+    };
+    let sign = if address.add { '+' } else { '-' };
+    let moved = format!("uint32_t moved = {base} {sign} ({offset}); ");
+    if address.index != Index::Offset && address.base == PC {
+        return Err("PC üzerine geri yazma".to_string());
+    }
+    let update = format!("cpu->r[{}] = moved; ", address.base.0);
+    Ok(match address.index {
+        Index::Offset => (format!("{moved}uint32_t addr = moved; "), String::new()),
+        Index::Pre => (format!("{moved}uint32_t addr = moved; "), update),
+        Index::Post => (format!("{moved}uint32_t addr = {base}; "), update),
+    })
+}
+
+fn load(at: u32, width: Width, rd: Reg, from: Address) -> Result<String, String> {
+    if rd == PC {
+        return Err("bellekten atlama henüz desteklenmiyor".to_string());
+    }
+    let value = match width {
+        Width::Word => "load32(mem, addr)",
+        Width::Byte => "mem_read8(mem, addr)",
+        Width::Half => "load16(mem, addr)",
+        Width::SignedByte => "(uint32_t)(int8_t)mem_read8(mem, addr)",
+        Width::SignedHalf => "(uint32_t)(int16_t)load16(mem, addr)",
+        Width::Double => return Err("LDRD henüz desteklenmiyor".to_string()),
+    };
+    let (setup, update) = address(at, from)?;
+    // The loaded value wins if rd is also the base
+    Ok(format!("{setup}uint32_t value = {value}; {update}cpu->r[{}] = value;", rd.0))
+}
+
+fn store(at: u32, width: Width, rd: Reg, to: Address) -> Result<String, String> {
+    if rd == PC {
+        return Err("PC'yi belleğe yazma henüz desteklenmiyor".to_string());
+    }
+    let name = match width {
+        Width::Word => "store32",
+        Width::Byte => "mem_write8",
+        Width::Half => "store16",
+        _ => return Err("STRD henüz desteklenmiyor".to_string()),
+    };
+    let (setup, update) = address(at, to)?;
+    Ok(format!("{setup}{name}(mem, addr, cpu->r[{}]); {update}", rd.0).trim_end().to_string())
+}
+
+fn block(load: bool, base: Reg, regs: u16, add: bool, before: bool, writeback: bool) -> Result<String, String> {
+    let has = |reg: Reg| regs >> reg.0 & 1 == 1;
+    if base == PC || (writeback && has(base)) || (!load && has(PC)) || (load && has(PC) && base != SP) {
+        return Err("bu register listesi henüz desteklenmiyor".to_string());
+    }
+    let size = regs.count_ones() * 4;
+    // The lowest register always goes to the lowest address
+    let start = match (add, before) {
+        (true, false) => "base".to_string(),
+        (true, true) => "base + 4".to_string(),
+        (false, false) => format!("base - {}", size - 4),
+        (false, true) => format!("base - {size}"),
+    };
+    let mut c = format!("uint32_t base = cpu->r[{}]; uint32_t addr = {start}; ", base.0);
+    for (slot, reg) in (0..16).filter(|&n| has(Reg(n))).enumerate() {
+        let at = slot * 4;
+        let _ = if load {
+            write!(c, "cpu->r[{reg}] = mem_read32(mem, (addr + {at}) & ~3u); ")
+        } else {
+            write!(c, "mem_write32(mem, (addr + {at}) & ~3u, cpu->r[{reg}]); ")
+        };
+    }
+    if writeback {
+        let _ = write!(c, "cpu->r[{}] = base {} {size}; ", base.0, if add { '+' } else { '-' });
+    }
+    if load && has(PC) {
+        c.push_str("return;");
+    }
+    Ok(c.trim_end().to_string())
+}

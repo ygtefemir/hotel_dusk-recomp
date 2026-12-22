@@ -23,6 +23,13 @@ pub enum Cond { Eq, Ne, Cs, Cc, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le, Al }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluOp { And, Eor, Sub, Rsb, Add, Adc, Sbc, Rsc, Tst, Teq, Cmp, Cmn, Orr, Mov, Bic, Mvn }
 
+impl AluOp {
+    /// TST/TEQ/CMP/CMN only set flags and have no destination.
+    pub fn is_compare(self) -> bool {
+        matches!(self, AluOp::Tst | AluOp::Teq | AluOp::Cmp | AluOp::Cmn)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftKind { Lsl, Lsr, Asr, Ror }
 

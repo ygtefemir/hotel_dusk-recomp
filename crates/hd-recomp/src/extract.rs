@@ -61,6 +61,6 @@ pub fn arm9_code(rom: &[u8], header: &Header) -> Result<Vec<u8>, String> {
     lzrev::decompress(stored).ok_or_else(|| "ARM9: LZrev açılamadı".to_string())
 }
 
-fn write(path: &Path, data: &[u8]) -> Result<(), String> {
+pub fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     fs::write(path, data).map_err(|e| format!("{} yazılamadı: {e}", path.display()))
 }

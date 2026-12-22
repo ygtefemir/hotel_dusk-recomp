@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hd-arm", "crates/hd-format", "crates/hd-rom", "crates/hd-recomp"]
+members = ["crates/hd-arm", "crates/hd-format", "crates/hd-rom", "crates/hd-recomp", "crates/hd-runtime"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,4 +9,5 @@ publish = false
 
 [workspace.dependencies]
 hd-arm = { path = "crates/hd-arm" }
+hd-format = { path = "crates/hd-format" }
 hd-rom = { path = "crates/hd-rom" }

@@ -1,5 +1,8 @@
 mod disasm;
+mod emit;
 mod extract;
+mod function;
+mod translate;
 
 use hd_rom::{Header, Overlay};
 use std::ops::Range;
@@ -10,6 +13,7 @@ const USAGE: &str = "kullanım:
   hd-recomp <rom.nds>                                     özet
   hd-recomp <rom.nds> <ad>                                dosya ara
   hd-recomp <rom.nds> --extract                           kodu çıkar
+  hd-recomp <rom.nds> --translate                         seçili fonksiyonları C'ye çevir
   hd-recomp <rom.nds> --disasm <adres> [sayı] [overlay]   komutları listele";
 
 fn main() -> ExitCode {
@@ -49,6 +53,9 @@ fn run(rom: &[u8], args: &[&str]) -> Result<(), String> {
     match args {
         ["--extract"] => {
             return extract::extract(rom, &header, &overlays, &files, Path::new("extracted"));
+        }
+        ["--translate"] => {
+            return translate::translate(rom, &header, &overlays, &files, Path::new("generated"));
         }
         ["--disasm", addr, rest @ ..] if rest.len() <= 2 => {
             let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16)
