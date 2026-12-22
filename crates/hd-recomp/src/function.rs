@@ -1,27 +1,63 @@
 //! Finds the instructions that belong to one function.
 
-use hd_arm::{Cond, Instr, Op, Reg, decode};
-use std::collections::BTreeMap;
+use hd_arm::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Instructions of a function by address.
 pub type Function = BTreeMap<u32, Instr>;
 
 /// Follows the control flow from `entry` until every path returns. Constants
 /// between the instructions are never reached, so they are never decoded.
+/// Fails at the first problem, so the result is always complete.
 pub fn discover(code: &[u8], base: u32, entry: u32) -> Result<Function, String> {
-    let mut found = Function::new();
-    let mut pending = vec![entry];
+    let found = trace(code, base, entry);
+    match found.problems.first() {
+        Some((addr, problem)) => Err(format!("{addr:#010x}: {problem}")),
+        None => Ok(found.function),
+    }
+}
 
-    while let Some(addr) = pending.pop() {
+/// A function as far as it could be followed.
+pub struct Trace {
+    pub function: Function,
+    /// Address and reason of every path that had to be abandoned.
+    pub problems: Vec<(u32, String)>,
+}
+
+/// Like `discover`, but notes problems and continues with the other paths.
+pub fn trace(code: &[u8], base: u32, entry: u32) -> Trace {
+    let mut found = Function::new();
+    let mut problems = Vec::new();
+    let mut pending = vec![entry];
+    let mut tables = BTreeSet::new();
+
+    loop {
+        let Some(addr) = pending.pop() else {
+            // A table is only recognized once the code before it is known
+            for &addr in found.keys() {
+                if let Some(table) = jump_table(&found, addr)
+                    && tables.insert(addr)
+                {
+                    pending.extend(table.entries());
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            continue;
+        };
         if found.contains_key(&addr) {
             continue;
         }
-        let word = addr
-            .checked_sub(base)
-            .and_then(|start| code.get(start as usize..)?.first_chunk())
-            .ok_or_else(|| format!("{addr:#010x}: akış kodun dışına çıkıyor"))?;
-        let instr = decode(addr, u32::from_le_bytes(*word))
-            .ok_or_else(|| format!("{addr:#010x}: tanınmayan komut"))?;
+        let word = addr.checked_sub(base).and_then(|start| code.get(start as usize..)?.first_chunk());
+        let Some(word) = word else {
+            problems.push((addr, "akış kodun dışına çıkıyor".to_string()));
+            continue;
+        };
+        let Some(instr) = decode(addr, u32::from_le_bytes(*word)) else {
+            problems.push((addr, "tanınmayan komut".to_string()));
+            continue;
+        };
 
         if let Op::Branch { link: false, target } = instr.op {
             pending.push(target);
@@ -31,7 +67,78 @@ pub fn discover(code: &[u8], base: u32, entry: u32) -> Result<Function, String> 
         }
         found.insert(addr, instr);
     }
-    Ok(found)
+    Trace { function: found, problems }
+}
+
+/// Compiled `switch`: `add pc, pc, index, lsl #2` jumps to one of the
+/// instructions that follow it.
+pub struct JumpTable {
+    pub index: Reg,
+    first: u32,
+    len: u32,
+}
+
+impl JumpTable {
+    /// Address of the instruction for every index, starting at 0.
+    pub fn entries(&self) -> impl Iterator<Item = u32> + use<> {
+        (self.first..).step_by(4).take(self.len as usize)
+    }
+}
+
+/// Recognizes the jump at `addr` if the code before it limits the index:
+///
+/// ```text
+/// cmp rX, #N                  cmp rX, #N       (signed index)
+/// addls pc, pc, rX, lsl #2    bgt default
+///                             cmp rX, #0
+///                             addge pc, pc, rX, lsl #2
+/// ```
+pub fn jump_table(function: &Function, addr: u32) -> Option<JumpTable> {
+    const PC: Reg = Reg(15);
+    let instr = function.get(&addr)?;
+    let Op::Alu { op: AluOp::Add, set_flags: false, rd: PC, rn: PC, operand } = instr.op else {
+        return None;
+    };
+    let Operand::Reg(index, Shift::Imm(ShiftKind::Lsl, 2)) = operand else {
+        return None;
+    };
+    let (compare, limit) = match (instr.cond, compared_with(function, index, addr)?) {
+        (Cond::Ls, found) => found,
+        (Cond::Ge, (zero, 0)) => {
+            let skip = function.get(&(zero - 4))?;
+            if skip.cond != Cond::Gt || !matches!(skip.op, Op::Branch { link: false, .. }) {
+                return None;
+            }
+            compared_with(function, index, zero - 4)?
+        }
+        _ => return None,
+    };
+    // Code that jumps in between would skip the limit
+    let bypassed = function.values().any(|instr| {
+        matches!(instr.op, Op::Branch { link: false, target } if compare < target && target <= addr)
+    });
+    // PC reads as addr + 8. A huge limit means this is not a real switch
+    (!bypassed && limit < 0x1000).then_some(JumpTable { index, first: addr + 8, len: limit + 1 })
+}
+
+/// Address and value of the `cmp reg, #value` whose flags and register are
+/// still unchanged when execution reaches `end`.
+fn compared_with(function: &Function, reg: Reg, end: u32) -> Option<(u32, u32)> {
+    let mut addr = end;
+    loop {
+        addr = addr.checked_sub(4)?;
+        let instr = function.get(&addr)?;
+        let moves_reg = |at: Address| at.base == reg && at.index != Index::Offset;
+        match instr.op {
+            Op::Alu { op: AluOp::Cmp, rn, operand: Operand::Imm { value, .. }, .. } => {
+                return (rn == reg && instr.cond == Cond::Al).then_some((addr, value));
+            }
+            Op::Alu { set_flags: false, rd, .. } if rd != reg && rd != Reg(15) => {}
+            Op::Load { rd, addr: at, .. } if rd != reg && rd != Reg(15) && !moves_reg(at) => {}
+            Op::Store { addr: at, .. } if !moves_reg(at) => {}
+            _ => return None,
+        }
+    }
 }
 
 /// Whether execution never continues at the next instruction.
@@ -80,6 +187,34 @@ mod tests {
         let found = discover(&code, BASE, BASE + 4).unwrap();
         let c = emit("f", BASE + 4, &found, |_| None).unwrap();
         assert!(c.contains("(void)mem;\n    goto L_00001004;\n"), "{c}");
+    }
+
+    /// Both forms of the bounds check give the number of cases; anything that
+    /// makes the limit unreliable is not treated as a table.
+    #[test]
+    fn recognizes_jump_tables() {
+        const RET: u32 = 0xE12F_FF1E; // bx lr
+        let table = |words: &[u32], addr| {
+            let found = trace(&code(words), BASE, BASE).function;
+            jump_table(&found, addr).map(|t| t.entries().collect::<Vec<_>>())
+        };
+        // cmp r0, #1; mov r1, #0; addls pc, pc, r0, lsl #2; default; 2 cases
+        let unsigned = [0xE350_0001, 0xE3A0_1000, 0x908F_F100, RET, RET, RET];
+        assert_eq!(table(&unsigned, 0x1008), Some(vec![0x1010, 0x1014]));
+
+        // cmp r0, #1; bgt default; cmp r0, #0; addge pc, pc, r0, lsl #2; ...
+        let signed = [0xE350_0001, 0xCA00_0001, 0xE350_0000, 0xA08F_F100, RET, RET, RET];
+        assert_eq!(table(&signed, 0x100C), Some(vec![0x1014, 0x1018]));
+
+        let mut changed = unsigned;
+        changed[1] = 0xE3A0_0005; // mov r0, #5
+        assert_eq!(table(&changed, 0x1008), None);
+        let mut other = unsigned;
+        other[0] = 0xE351_0001; // cmp r1, #1
+        assert_eq!(table(&other, 0x1008), None);
+        let mut bypassed = unsigned;
+        bypassed[4] = 0xEAFF_FFFC; // case 0: b 0x1008
+        assert_eq!(table(&bypassed, 0x1008), None);
     }
 
     /// Unknown words, leaving the code and unsupported instructions are errors

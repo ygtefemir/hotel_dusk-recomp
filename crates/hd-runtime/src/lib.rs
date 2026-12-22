@@ -13,6 +13,7 @@ pub struct Cpu {
     pub z : u8,
     pub c : u8,
     pub v : u8,
+    pub q : u8,
 }
 
 /// Signature shared by all generated functions.

@@ -37,6 +37,7 @@ pub struct Overlay {
 }
 
 const OVERLAY_ENTRY_SIZE : usize = 0x20;
+const AUTOLOAD_ENTRY_SIZE : usize = 12;
 const FAT_ENTRY_SIZE : usize = 8;
 
 /// Marker the DS SDK places in the ARM9 footer and in the build info block.
@@ -136,16 +137,49 @@ pub fn arm9<'a>(rom : &'a [u8], header : &Header) -> Option<&'a [u8]>{
 ///
 /// Layout from ds-rom: `raw/arm9_footer.rs` and `raw/build_info.rs`.
 pub fn arm9_compressed_end(rom : &[u8], header : &Header) -> Option<u32>{
+    getter(0x14, build_info(rom, header, arm9(rom, header)?)?)
+}
+
+/// The build info block inside `code`, the ARM9 binary.
+fn build_info<'a>(rom : &[u8], header : &Header, code : &'a [u8]) -> Option<&'a [u8]>{
     // The footer sits right after the binary and is not counted in its size
     let footer = rom.get(header.rom_offset as usize + header.size as usize..)?;
     if getter(0,footer)? != NITROCODE {
         return None;
     }
-    let build_info = arm9(rom, header)?.get(getter(4,footer)? as usize..)?;
-    if getter(0x1C,build_info)? != NITROCODE {
+    let info = code.get(getter(4,footer)? as usize..)?;
+    (getter(0x1C,info)? == NITROCODE).then_some(info)
+}
+
+/// Part of the ARM9 binary that startup code copies elsewhere, such as ITCM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Autoload {
+    pub ram_address : u32,
+    /// Position in the decompressed ARM9 binary.
+    pub range : Range<usize>,
+}
+
+/// Reads the autoload table from `code`, the decompressed ARM9 binary.
+///
+/// Layout from ds-rom: `raw/build_info.rs` and `raw/autoload_info.rs`.
+pub fn autoloads(rom : &[u8], header : &Header, code : &[u8]) -> Option<Vec<Autoload>>{
+    let info = build_info(rom, header, code)?;
+    let offset = |field| Some(getter(field,info)?.checked_sub(header.ram_address)? as usize);
+    let table = code.get(offset(0x00)?..offset(0x04)?)?;
+    if table.len() % AUTOLOAD_ENTRY_SIZE != 0 {
         return None;
     }
-    getter(0x14,build_info)
+    // The parts are stored back to back
+    let mut start = offset(0x08)?;
+    table
+        .chunks_exact(AUTOLOAD_ENTRY_SIZE)
+        .map(|entry| {
+            let range = start..start.checked_add(getter(0x04,entry)? as usize)?;
+            code.get(range.clone())?;
+            start = range.end;
+            Some(Autoload { ram_address : getter(0x00,entry)?, range })
+        })
+        .collect()
 }
 
 /// Reads the ARM9 overlay table. Returns `None` if it is truncated or malformed.
@@ -252,6 +286,33 @@ mod tests {
             broken[marker] = 0;
             assert_eq!(arm9_compressed_end(&broken, &header), None);
         }
+    }
+
+    #[test]
+    fn autoloads_reads_every_part() {
+        let mut header = sample_header();
+        (header.rom_offset, header.size) = (0, 0x50);
+        let base = header.ram_address;
+        let mut rom = vec![0u8; 0x58];
+        let mut put = |at : usize, value : u32| rom[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        put(0x50, NITROCODE); // footer: build info at ARM9 + 0
+        put(0x1C, NITROCODE);
+        put(0x00, base + 0x38); // table start, table end, first part
+        put(0x04, base + 0x50);
+        put(0x08, base + 0x20);
+        put(0x38, 0x01FF_8000); // address, size, bss size
+        put(0x3C, 0x10);
+        put(0x44, 0x027E_0000);
+        put(0x48, 0x08);
+
+        let list = autoloads(&rom, &header, &rom[..0x50]).unwrap();
+        assert_eq!(list, [
+            Autoload { ram_address : 0x01FF_8000, range : 0x20..0x30 },
+            Autoload { ram_address : 0x027E_0000, range : 0x30..0x38 },
+        ]);
+
+        rom[0x48] = 0x21; // second part runs past the end
+        assert!(autoloads(&rom, &header, &rom[..0x50]).is_none());
     }
 
     #[test]

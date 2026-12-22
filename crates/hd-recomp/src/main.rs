@@ -2,6 +2,8 @@ mod disasm;
 mod emit;
 mod extract;
 mod function;
+mod modules;
+mod scan;
 mod translate;
 
 use hd_rom::{Header, Overlay};
@@ -13,6 +15,7 @@ const USAGE: &str = "kullanım:
   hd-recomp <rom.nds>                                     özet
   hd-recomp <rom.nds> <ad>                                dosya ara
   hd-recomp <rom.nds> --extract                           kodu çıkar
+  hd-recomp <rom.nds> --scan                              fonksiyonları tara, eksikleri say
   hd-recomp <rom.nds> --translate                         seçili fonksiyonları C'ye çevir
   hd-recomp <rom.nds> --disasm <adres> [sayı] [overlay]   komutları listele";
 
@@ -55,7 +58,13 @@ fn run(rom: &[u8], args: &[&str]) -> Result<(), String> {
             return extract::extract(rom, &header, &overlays, &files, Path::new("extracted"));
         }
         ["--translate"] => {
-            return translate::translate(rom, &header, &overlays, &files, Path::new("generated"));
+            let modules = modules::load(rom, &header, &overlays, &files)?;
+            return translate::translate(&modules, Path::new("generated"));
+        }
+        ["--scan"] => {
+            let modules = modules::load(rom, &header, &overlays, &files)?;
+            scan::scan(&modules, header.entry_address);
+            return Ok(());
         }
         ["--disasm", addr, rest @ ..] if rest.len() <= 2 => {
             let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16)

@@ -3,7 +3,7 @@
 //! Every instruction becomes its own block of C. Anything not handled here is
 //! an error: a silently skipped instruction would be very hard to find later.
 
-use crate::function::Function;
+use crate::function::{Function, jump_table};
 use hd_arm::*;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -27,6 +27,7 @@ pub fn emit(
             Op::Branch { link: false, target } => Some(target),
             _ => None,
         })
+        .chain(function.keys().filter_map(|&addr| jump_table(function, addr)).flat_map(|table| table.entries()))
         .collect();
 
     let mut out = format!("void {name}(Cpu *cpu, Memory *mem) {{\n");
@@ -40,7 +41,7 @@ pub fn emit(
         if targets.contains(&addr) {
             let _ = writeln!(out, "L_{addr:08x}:");
         }
-        let body = body(addr, &instr.op, &callee).map_err(|e| format!("{addr:#010x}  {instr}: {e}"))?;
+        let body = body(function, addr, &instr.op, &callee).map_err(|e| format!("{addr:#010x}  {instr}: {e}"))?;
         let _ = writeln!(out, "    /* {addr:08x}  {instr} */");
         let _ = match condition(instr.cond) {
             Some(cond) => writeln!(out, "    if ({cond}) {{ {body} }}"),
@@ -49,6 +50,11 @@ pub fn emit(
     }
     out.push_str("}\n");
     Ok(out)
+}
+
+/// Why the instruction at `addr` cannot be translated yet, if it cannot.
+pub fn unsupported(function: &Function, addr: u32) -> Option<String> {
+    body(function, addr, &function[&addr].op, &|_| Some(String::new())).err()
 }
 
 /// C expression for a condition; `None` means always.
@@ -77,7 +83,16 @@ fn read(reg: Reg, pc: u32) -> String {
     if reg == PC { format!("{pc:#x}u") } else { format!("cpu->r[{}]", reg.0) }
 }
 
-fn body(addr: u32, op: &Op, callee: &impl Fn(u32) -> Option<String>) -> Result<String, String> {
+fn body(
+    function: &Function,
+    addr: u32,
+    op: &Op,
+    callee: &impl Fn(u32) -> Option<String>,
+) -> Result<String, String> {
+    if let Some(table) = jump_table(function, addr) {
+        let cases = table.entries().enumerate().map(|(n, entry)| format!("case {n}: goto L_{entry:08x}; "));
+        return Ok(format!("switch ({}) {{ {}}}", read(table.index, addr + 8), cases.collect::<String>()));
+    }
     match *op {
         Op::Alu { op, set_flags, rd, rn, operand } => alu(addr, op, set_flags, rd, rn, operand),
         Op::Load { width, user: false, rd, addr: at } => load(addr, width, rd, at),
@@ -85,13 +100,36 @@ fn body(addr: u32, op: &Op, callee: &impl Fn(u32) -> Option<String>) -> Result<S
         Op::Block { load, base, regs, add, before, writeback, user: false } => {
             block(load, base, regs, add, before, writeback)
         }
+        Op::Mul { .. }
+        | Op::MulLong { .. }
+        | Op::MulHalf { .. }
+        | Op::MulWordHalf { .. }
+        | Op::MulHalfLong { .. } => multiply(op),
         Op::Branch { link: false, target } => Ok(format!("goto L_{target:08x};")),
         Op::Branch { link: true, target } => {
             let name = callee(target).ok_or_else(|| format!("{target:#010x} henüz çevrilmedi"))?;
             Ok(format!("cpu->r[14] = {:#x}u; {name}(cpu, mem);", addr + 4))
         }
         Op::BranchReg { link: false, rm: LR } => Ok(RETURN.to_string()),
-        _ => Err("bu komut henüz desteklenmiyor".to_string()),
+        _ => Err(format!("{} henüz desteklenmiyor", family(op))),
+    }
+}
+
+/// Groups instructions that need the same feature, for error messages.
+fn family(op: &Op) -> &'static str {
+    match op {
+        Op::Saturating { .. } => "doygun toplama",
+        Op::Clz { .. } => "clz",
+        Op::Swap { .. } => "swp",
+        Op::BranchThumb { .. } => "Thumb çağrısı",
+        Op::BranchReg { link: true, .. } => "register'dan çağrı (blx)",
+        Op::BranchReg { link: false, .. } => "register'a atlama (bx)",
+        Op::Mrs { .. } | Op::Msr { .. } => "durum register'ı (mrs/msr)",
+        Op::Coproc { .. } => "coprocessor (mcr/mrc)",
+        Op::Preload { .. } => "pld",
+        Op::Swi { .. } => "BIOS çağrısı (swi)",
+        Op::Bkpt { .. } => "bkpt",
+        _ => "kullanıcı modu erişimi",
     }
 }
 
@@ -118,6 +156,8 @@ fn alu(addr: u32, op: AluOp, set_flags: bool, rd: Reg, rn: Reg, operand: Operand
         let lr = Operand::Reg(LR, Shift::Imm(ShiftKind::Lsl, 0));
         return if op == AluOp::Mov && !set_flags && operand == lr {
             Ok(RETURN.to_string())
+        } else if op == AluOp::Add && rn == PC {
+            Err("jump table (add pc, pc) kalıba uymuyor".to_string())
         } else {
             Err("hesaplanan atlama henüz desteklenmiyor".to_string())
         };
@@ -193,6 +233,52 @@ fn alu(addr: u32, op: AluOp, set_flags: bool, rd: Reg, rn: Reg, operand: Operand
     Ok(c)
 }
 
+/// All multiplies. PC is not allowed as an operand (ARM ARM, A4.1), and C and
+/// V keep their value.
+fn multiply(op: &Op) -> Result<String, String> {
+    let r = |reg: Reg| format!("cpu->r[{}]", reg.0);
+    let half = |reg: Reg, half: Half| match half {
+        Half::Bottom => format!("bottom(cpu->r[{}])", reg.0),
+        Half::Top => format!("top(cpu->r[{}])", reg.0),
+    };
+    // Accumulating overflow is recorded in Q, but the result still wraps
+    let accumulate = |rd: Reg, product: String, acc: Option<Reg>| match acc {
+        Some(rn) => format!("{} = add_q(cpu, {product}, {});", r(rd), r(rn)),
+        None => format!("{} = {product};", r(rd)),
+    };
+    let pair = |lo: Reg, hi: Reg| format!("((uint64_t){} << 32 | {})", r(hi), r(lo));
+    let split = |lo: Reg, hi: Reg| format!("{} = (uint32_t)res; {} = (uint32_t)(res >> 32);", r(lo), r(hi));
+
+    let c = match *op {
+        Op::Mul { set_flags, rd, rm, rs, acc } => {
+            let acc = acc.map_or(String::new(), |rn| format!(" + {}", r(rn)));
+            let flags = if set_flags { "set_nz(cpu, res); " } else { "" };
+            format!("uint32_t res = {} * {}{acc}; {flags}{} = res;", r(rm), r(rs), r(rd))
+        }
+        Op::MulLong { signed, accumulate, set_flags, lo, hi, rm, rs } => {
+            let product = if signed { "mul_signed" } else { "mul_unsigned" };
+            let acc = if accumulate { format!(" + {}", pair(lo, hi)) } else { String::new() };
+            let flags = if set_flags { "cpu->n = (uint8_t)(res >> 63); cpu->z = res == 0; " } else { "" };
+            format!("uint64_t res = {product}({}, {}){acc}; {flags}{}", r(rm), r(rs), split(lo, hi))
+        }
+        Op::MulHalf { rd, rm, x, rs, y, acc } => {
+            accumulate(rd, format!("(uint32_t)({} * {})", half(rm, x), half(rs, y)), acc)
+        }
+        Op::MulWordHalf { rd, rm, rs, y, acc } => {
+            accumulate(rd, format!("(uint32_t)((int64_t)(int32_t){} * {} >> 16)", r(rm), half(rs, y)), acc)
+        }
+        Op::MulHalfLong { lo, hi, rm, x, rs, y } => {
+            let product = format!("(uint64_t)(int64_t)({} * {})", half(rm, x), half(rs, y));
+            format!("uint64_t res = {product} + {}; {}", pair(lo, hi), split(lo, hi))
+        }
+        _ => return Err("çarpma değil".to_string()),
+    };
+    if c.contains(&r(PC)) {
+        return Err("çarpmada PC kullanımı tanımsız".to_string());
+    }
+    Ok(c)
+}
+
 /// Declares `addr`, the address to access, and returns the base update.
 fn address(at: u32, address: Address) -> Result<(String, String), String> {
     let pc = at + 8;
@@ -216,7 +302,12 @@ fn address(at: u32, address: Address) -> Result<(String, String), String> {
 
 fn load(at: u32, width: Width, rd: Reg, from: Address) -> Result<String, String> {
     if rd == PC {
-        return Err("bellekten atlama henüz desteklenmiyor".to_string());
+        let what = match from.base {
+            SP => "ldr pc ile dönüş",
+            PC => "ldr pc ile sabit adrese atlama",
+            _ => "bellekten atlama",
+        };
+        return Err(format!("{what} henüz desteklenmiyor"));
     }
     let value = match width {
         Width::Word => "load32(mem, addr)",

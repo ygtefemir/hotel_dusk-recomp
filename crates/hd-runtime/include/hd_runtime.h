@@ -7,7 +7,7 @@
 
 typedef struct {
     uint32_t r[16];
-    uint8_t n, z, c, v; /* flags, each 0 or 1 */
+    uint8_t n, z, c, v, q; /* flags, each 0 or 1 */
 } Cpu;
 
 typedef struct Memory Memory;
@@ -69,6 +69,30 @@ static inline uint32_t add_flags(Cpu *cpu, uint32_t a, uint32_t b, uint32_t carr
     cpu->c = (uint8_t)(sum >> 32);
     cpu->v = (~(a ^ b) & (a ^ res)) >> 31;
     return res;
+}
+
+/* a + b, setting the sticky Q flag if the signed result overflows. */
+static inline uint32_t add_q(Cpu *cpu, uint32_t a, uint32_t b) {
+    uint32_t res = a + b;
+    cpu->q |= (~(a ^ b) & (a ^ res)) >> 31;
+    return res;
+}
+
+/* Signed halves of a register, for the 16-bit multiplies. */
+static inline int32_t bottom(uint32_t value) {
+    return (int16_t)value;
+}
+
+static inline int32_t top(uint32_t value) {
+    return (int16_t)(value >> 16);
+}
+
+static inline uint64_t mul_unsigned(uint32_t a, uint32_t b) {
+    return (uint64_t)a * b;
+}
+
+static inline uint64_t mul_signed(uint32_t a, uint32_t b) {
+    return (uint64_t)((int64_t)(int32_t)a * (int32_t)b);
 }
 
 /* Unaligned words are read from the aligned address and rotated. */
