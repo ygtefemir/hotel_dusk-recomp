@@ -5,6 +5,7 @@ mod speaker;
 mod wav;
 mod window;
 
+use hd_runtime::gpu::Painter;
 use hd_runtime::video::Output;
 use hd_runtime::{Card, Cpu, Memory, Save, SoundOutput, call, report, settings};
 use std::path::Path;
@@ -106,6 +107,11 @@ fn boot(
     mem.io.verbose = true;
     mem.io.frame_limit = frames;
     mem.video.output = output;
+    if frames.is_none() {
+        // Without a window the processor draws, so that every PC gives the
+        // same picture
+        mem.video.painter = Painter::new().inspect_err(|e| eprintln!("3D'yi işlemci çizecek, ekran kartı açılamadı: {e}")).ok();
+    }
     if let Some(sound) = sound {
         mem.arm7.set_sound_output(sound);
     }

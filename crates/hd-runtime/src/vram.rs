@@ -96,6 +96,16 @@ impl Vram {
         value
     }
 
+    /// Copies an area from its start on.
+    pub fn copy(&self, area : Area, target : &mut [u8]) {
+        for (number, target) in target.chunks_mut(PAGE).enumerate() {
+            target.fill(0);
+            for page in &self.pages[area as usize * PAGES + number] {
+                target.iter_mut().zip(&self.bytes[*page..]).for_each(|(target, byte)| *target |= byte);
+            }
+        }
+    }
+
     pub fn write<const N : usize>(&mut self, area : Area, offset : usize, value : [u8; N]) {
         for page in &self.pages[area as usize * PAGES + offset / PAGE] {
             let at = page + offset % PAGE;
@@ -184,6 +194,9 @@ mod tests {
         vram.write(Plain, 0x2_0000, [4]);
         vram.configure([0x81, 0x81, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(vram.read(BackgroundA, 0), [5]);
+        let mut copy = [7; PAGE + 1];
+        vram.copy(BackgroundA, &mut copy);
+        assert_eq!([copy[0], copy[1], copy[PAGE]], [5, 0, 0]);
         vram.write(BackgroundA, 0, [8]);
         vram.configure([0x80, 0x80, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!([vram.read(Plain, 0), vram.read(Plain, 0x2_0000)], [[8], [8]]);

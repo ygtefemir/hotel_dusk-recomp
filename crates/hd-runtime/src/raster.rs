@@ -25,10 +25,10 @@ pub struct Pixel {
 }
 
 #[derive(Clone, Copy)]
-struct Dot {
-    color : [i64; 3],
-    alpha : i64,
-    depth : i64,
+pub struct Dot {
+    pub color : [i64; 3],
+    pub alpha : i64,
+    pub depth : i64,
     /// Polygon ID of the last translucent polygon here.
     translucent : Option<u32>,
 }
@@ -47,24 +47,25 @@ pub fn check(control : u16, geometry : &mut Geometry) {
     }
 }
 
-pub fn draw(io : &Io, vram : &Vram, scene : &Scene) -> Vec<Pixel> {
-    let control = io.get(DISP3DCNT);
-    let clear = (io.get(CLEAR_COLOR + 2) as i64, io.get(CLEAR_DEPTH) as i64 & 0x7FFF);
-    let empty = Dot {
+/// What a pixel is before anything is drawn.
+pub fn background(io : &Io) -> Dot {
+    let depth = io.get(CLEAR_DEPTH) as i64 & 0x7FFF;
+    Dot {
         color : rgb(io.get(CLEAR_COLOR)).map(|value| value as i64),
-        alpha : clear.0 & 0x1F,
-        depth : clear.1 * 0x200 + (clear.1 + 1) / 0x8000 * 0x1FF,
+        alpha : io.get(CLEAR_COLOR + 2) as i64 & 0x1F,
+        depth : depth * 0x200 + (depth + 1) / 0x8000 * 0x1FF,
         translucent : None,
-    };
-    let mut target = Target {
-        dots : vec![empty; WIDTH * HEIGHT],
-        vram,
-        depth_is_w : scene.depth_is_w,
-        textures : control & 1 == 1,
-        blending : control >> 3 & 1 == 1,
-        smallest_alpha : if control >> 2 & 1 == 1 { io.get(ALPHA_TEST_REF) as i64 & 0x1F } else { 0 },
-    };
-    // Whatever shines through comes after everything solid
+    }
+}
+
+/// Only pixels with more alpha than this are drawn.
+pub fn smallest_alpha(io : &Io) -> i64 {
+    if io.get(DISP3DCNT) >> 2 & 1 == 1 { io.get(ALPHA_TEST_REF) as i64 & 0x1F } else { 0 }
+}
+
+/// The solid polygons and the translucent ones, in the order in which they
+/// are drawn: whatever shines through comes after everything solid.
+pub fn in_order(scene : &Scene) -> (Vec<&Polygon>, Vec<&Polygon>) {
     let shadow = |polygon : &&Polygon| polygon.attributes >> 4 & 3 == 3;
     let (mut translucent, solid) : (Vec<&Polygon>, Vec<&Polygon>) =
         scene.polygons.iter().filter(|polygon| !shadow(polygon)).partition(|polygon| is_translucent(polygon));
@@ -74,19 +75,52 @@ pub fn draw(io : &Io, vram : &Vram, scene : &Scene) -> Vec<Pixel> {
             (lines.clone().max(), lines.min())
         });
     }
+    (solid, translucent)
+}
+
+/// `gpu` does the same with the graphics card.
+pub fn draw(io : &Io, vram : &Vram, scene : &Scene) -> Vec<Pixel> {
+    let control = io.get(DISP3DCNT);
+    let mut target = Target {
+        dots : vec![background(io); WIDTH * HEIGHT],
+        vram,
+        depth_is_w : scene.depth_is_w,
+        textures : control & 1 == 1,
+        blending : control >> 3 & 1 == 1,
+        smallest_alpha : smallest_alpha(io),
+    };
+    let (solid, translucent) = in_order(scene);
     solid.into_iter().chain(translucent).for_each(|polygon| target.polygon(polygon));
     let pixel = |dot : Dot| Pixel { color : dot.color.map(|value| value as u32), alpha : dot.alpha as u32 };
     target.dots.into_iter().map(pixel).collect()
 }
 
-fn is_translucent(polygon : &Polygon) -> bool {
+pub fn is_translucent(polygon : &Polygon) -> bool {
     (1..31).contains(&(polygon.attributes >> 16 & 0x1F)) || matches!(polygon.texture >> 26 & 7, 1 | 6)
+}
+
+fn edges(polygon : &Polygon) -> impl Iterator<Item = (&Corner, &Corner)> {
+    let corners = &polygon.corners;
+    (0..corners.len()).map(|n| (&corners[n], &corners[(n + 1) % corners.len()]))
+}
+
+/// The upper and the lower end of the line that is left of a polygon seen from
+/// its edge.
+pub fn thin_line(polygon : &Polygon) -> Option<(&Corner, &Corner)> {
+    let key = |corner : &&Corner| (corner.y, corner.x);
+    let ends = || (polygon.corners.iter().min_by_key(key).unwrap(), polygon.corners.iter().max_by_key(key).unwrap());
+    polygon.thin.then(ends)
+}
+
+/// The edges of a wire-frame, each from its upper to its lower end.
+pub fn frame_lines(polygon : &Polygon) -> impl Iterator<Item = (&Corner, &Corner)> {
+    edges(polygon).map(|(a, b)| if (a.y, a.x) <= (b.y, b.x) { (a, b) } else { (b, a) })
 }
 
 /// While a polygon is drawn, the x of its corners has 6 more bits, which count
 /// 64ths of a pixel. Without them the texture would start at a slightly wrong
 /// place in every row, and straight lines in it would look like dots.
-const PART_BITS : u32 = 6;
+pub const PART_BITS : u32 = 6;
 
 /// The whole numbers `a + (b - a) * at / length`, rounded down, for every
 /// 64th `at`, but never beyond `a` and `b`.
@@ -132,18 +166,16 @@ impl Target<'_> {
     /// Lines and columns belong to a polygon from its first edge up to, but
     /// without, its last one, so neighbours do not overlap.
     fn polygon(&mut self, polygon : &Polygon) {
-        let corners : Vec<_> = polygon.corners.iter().map(|corner| Corner { x : corner.x << PART_BITS, ..*corner }).collect();
-        let edges = (0..corners.len()).map(|n| (&corners[n], &corners[(n + 1) % corners.len()]));
-        if polygon.thin {
-            let key = |corner : &&Corner| (corner.y, corner.x);
-            return self.line(polygon, corners.iter().min_by_key(key).unwrap(), corners.iter().max_by_key(key).unwrap());
+        let corners = polygon.corners.iter().map(|corner| Corner { x : corner.x << PART_BITS, ..*corner }).collect();
+        let polygon = &Polygon { corners, ..*polygon };
+        if let Some((a, b)) = thin_line(polygon) {
+            return self.line(polygon, a, b);
         }
         if polygon.attributes >> 16 & 0x1F == 0 {
-            // Wire-frame
-            return edges.for_each(|(a, b)| if (a.y, a.x) <= (b.y, b.x) { self.line(polygon, a, b) } else { self.line(polygon, b, a) });
+            return frame_lines(polygon).for_each(|(a, b)| self.line(polygon, a, b));
         }
         // Edges from top to bottom
-        let edges : Vec<_> = edges.filter(|(a, b)| a.y != b.y).map(|(a, b)| if a.y < b.y { (a, b) } else { (b, a) }).collect();
+        let edges : Vec<_> = edges(polygon).filter(|(a, b)| a.y != b.y).map(|(a, b)| if a.y < b.y { (a, b) } else { (b, a) }).collect();
         let top = edges.iter().map(|(a, _)| a.y).min().unwrap().max(0);
         let bottom = edges.iter().map(|(_, b)| b.y).max().unwrap().min(HEIGHT as i64);
         for y in top..bottom {
@@ -360,6 +392,7 @@ impl Target<'_> {
 mod tests {
     use super::*;
     use crate::Memory;
+    use crate::gpu;
 
     const RED : u32 = 0x001F;
     const WHITE : u32 = 0x7FFF;
@@ -402,7 +435,23 @@ mod tests {
     fn picture(mem : &mut Memory) -> Vec<Pixel> {
         mem.write32(0x0400_0540, 0);
         mem.io.geometry.vblank();
+        same_with_gpu(mem);
         draw(&mem.io, &mem.vram, &mem.io.geometry.ready)
+    }
+
+    /// Every scene of these tests also has to look the same when the graphics
+    /// card draws it. It needs a background.
+    fn same_with_gpu(mem : &mut Memory) {
+        let mut painter = gpu::tests::painter();
+        let Some(painter) = painter.as_mut() else { return };
+        mem.write32(CLEAR_COLOR, 31 << 16 | 0x2108);
+        let scene = &mem.io.geometry.ready;
+        assert_eq!(gpu::missing(&mem.io, scene), None);
+        let (left, right) = (draw(&mem.io, &mem.vram, scene), painter.draw(&mem.io, &mem.vram, scene).unwrap());
+        for (at, (left, right)) in left.iter().zip(&right).enumerate() {
+            assert_eq!(left, right, "x {} y {}", at % WIDTH, at / WIDTH);
+        }
+        mem.write32(CLEAR_COLOR, 0);
     }
 
     fn at(picture : &[Pixel], x : usize, y : usize) -> ([u32; 3], u32) {

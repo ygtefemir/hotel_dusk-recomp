@@ -6,6 +6,7 @@ mod cpu;
 mod dispatch;
 mod dma;
 mod geometry;
+pub mod gpu;
 mod io;
 mod math;
 mod memory;

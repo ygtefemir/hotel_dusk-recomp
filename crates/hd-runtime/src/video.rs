@@ -2,6 +2,7 @@
 //! "LCD" chapters of the GBA for what both have in common.
 
 use crate::{Memory, arm7};
+use crate::gpu::{self, Painter};
 use crate::io::{DISPCAPCNT, Io, POWCNT1};
 use crate::raster::{self, Pixel};
 use crate::vram::{Area, Vram};
@@ -30,6 +31,8 @@ pub struct Video {
     screens : [Vec<u32>; 2],
     pub output : Option<Output>,
     pub input : Input,
+    /// Draws the 3D scenes; without it the processor does.
+    pub painter : Option<Painter>,
     /// The picture of the 3D engine; empty before the first one.
     scene : Vec<Pixel>,
     /// DISPCAPCNT while the picture is being captured.
@@ -42,6 +45,7 @@ impl Default for Video {
             screens : [vec![0; WIDTH * HEIGHT], vec![0; WIDTH * HEIGHT]],
             output : None,
             input : Input::default(),
+            painter : None,
             scene : Vec::new(),
             capture : None,
         }
@@ -102,9 +106,25 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         arm7::show_buttons(mem);
     } else if line == SCENE_START {
         raster::check(mem.io.get(raster::DISP3DCNT), &mut mem.io.geometry);
-        mem.video.scene = raster::draw(&mem.io, &mem.vram, &mem.io.geometry.ready);
+        mem.video.scene = draw_scene(mem);
     }
     mem.video.output = Some(output);
+}
+
+fn draw_scene(mem : &mut Memory) -> Vec<Pixel> {
+    if let Some(painter) = &mut mem.video.painter {
+        match gpu::missing(&mem.io, &mem.io.geometry.ready) {
+            Some(what) => mem.io.geometry.note(what),
+            None => match painter.draw(&mem.io, &mem.vram, &mem.io.geometry.ready) {
+                Ok(scene) => return scene,
+                Err(error) => {
+                    eprintln!("ekran kartı 3D çizemedi, işlemci devam ediyor: {error}");
+                    mem.video.painter = None;
+                }
+            },
+        }
+    }
+    raster::draw(&mem.io, &mem.vram, &mem.io.geometry.ready)
 }
 
 /// Whether both engines make their picture brighter or darker by the same
