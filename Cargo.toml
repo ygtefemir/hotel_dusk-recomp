@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hd-rom", "crates/hd-recomp"]
+members = ["crates/hd-format", "crates/hd-rom", "crates/hd-recomp"]
 
 [workspace.package]
 version = "0.1.0"
