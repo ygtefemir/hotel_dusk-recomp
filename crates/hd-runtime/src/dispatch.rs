@@ -43,8 +43,8 @@ fn find(functions : &[Function], loaded : &[u32], addr : u32) -> Result<Generate
         .filter(|f| f.overlay < 0 || loaded.contains(&(f.overlay as u32)));
     match (matches.next(), matches.next()) {
         (Some(only), None) => Ok(only.run),
-        (Some(_), Some(_)) => Err(format!("{addr:#010x}: several loaded overlays have this function")),
-        (None, _) => Err(format!("{addr:#010x}: no translated function (loaded overlays: {loaded:?})")),
+        (Some(_), Some(_)) => Err(format!("{addr:#010x}: bu fonksiyon yüklü birden çok overlay'de var")),
+        (None, _) => Err(format!("{addr:#010x}: bu adreste çevrilmiş fonksiyon yok (yüklü overlay'ler: {loaded:?})")),
     }
 }
 
@@ -57,7 +57,7 @@ pub fn call(addr : u32, cpu : &mut Cpu, mem : &mut Memory) {
     // SAFETY: both pointers come from live, exclusive references, and the
     // generated code only uses them during the call.
     unsafe { run(cpu, mem) };
-    assert_eq!(cpu.r[15], RETURN_ADDRESS, "{addr:#010x} returned to the wrong address");
+    assert_eq!(cpu.r[15], RETURN_ADDRESS, "{addr:#010x} yanlış adrese döndü");
 }
 
 // Entry points for the generated C code, declared in include/hd_runtime.h. A
@@ -74,12 +74,12 @@ unsafe extern "C" fn call_indirect(cpu : *mut Cpu, mem : *mut Memory, addr : u32
 
 #[unsafe(no_mangle)]
 extern "C" fn bad_return(expected : u32, actual : u32) {
-    panic!("call before {expected:#010x} returned to {actual:#010x}");
+    panic!("{expected:#010x} adresinden önceki çağrı {actual:#010x} adresine döndü");
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn untranslated(addr : u32) {
-    panic!("{addr:#010x}: function is not translated; `hd-recomp --scan` lists what is missing");
+    panic!("{addr:#010x}: bu fonksiyon çevrilmedi, eksikleri `hd-recomp --scan` listeler");
 }
 
 #[cfg(test)]

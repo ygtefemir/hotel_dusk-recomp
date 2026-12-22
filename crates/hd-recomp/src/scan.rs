@@ -19,18 +19,44 @@ pub struct Found {
 }
 
 /// Follows every direct call, starting at `entry` in the first module and at
-/// every function whose address is stored somewhere.
+/// every function whose address is stored somewhere. The game can reach a
+/// function in other ways too; the runtime stops if it needs a missing one.
 pub fn find_functions(modules: &[Module], entry: u32) -> Vec<Found> {
-    let mut seen = function_pointers(modules);
+    let pointers = stored_addresses(modules);
+    let mut seen: BTreeSet<_> =
+        pointers.iter().copied().filter(|&(at, addr)| modules[at].word(addr).is_some_and(|w| saves_lr(addr, w))).collect();
     seen.insert((0, entry));
     let mut pending: Vec<_> = seen.iter().copied().collect();
+    let mut leaves = pointers.into_iter();
+    let mut inside = BTreeSet::new();
     let mut all = Vec::new();
 
-    while let Some((index, addr)) = pending.pop() {
+    loop {
+        // Functions that do not save LR are harder to tell from data, so they
+        // come last, when the code around them is known
+        let next = pending.pop().or_else(|| {
+            leaves.find(|&(index, addr)| {
+                !inside.contains(&(index, addr)) && !seen.contains(&(index, addr)) && {
+                    let found = trace(&modules[index].code, modules[index].base, addr);
+                    found.problems.is_empty() && found.function.keys().all(|&at| unsupported(&found.function, at).is_none())
+                }
+            })
+        });
+        let Some((index, addr)) = next else { break };
+        seen.insert((index, addr));
         let module = &modules[index];
         let Trace { function, mut problems } = trace(&module.code, module.base, addr);
         for (&at, instr) in &function {
             problems.extend(unsupported(&function, at).map(|reason| (at, reason)));
+            // `ldr lr, [pc, #offset]` before a `bx` names the code to run after it
+            if let Op::BranchReg { rm, .. } = instr.op
+                && rm != Reg(14)
+                && let Some(next) = literal_target(&function, at, Reg(14)).and_then(|literal| module.word(literal))
+                && let [only] = lookup(modules, index, next)[..]
+                && seen.insert((only, next))
+            {
+                pending.push((only, next));
+            }
             let target = match instr.op {
                 Op::Branch { link: true, target } => target,
                 Op::BranchThumb { target } => target | 1,
@@ -52,6 +78,7 @@ pub fn find_functions(modules: &[Module], entry: u32) -> Vec<Found> {
                 }
             }
         }
+        inside.extend(function.keys().map(|&at| (index, at)));
         all.push(Found { module: index, addr, function, problems });
     }
     all.sort_by_key(|found| (found.module, found.addr));
@@ -108,21 +135,15 @@ pub fn report(modules: &[Module], all: &[Found]) {
     }
 }
 
-/// Functions whose address appears as a word in code or data, such as vtable
-/// entries. Any word could look like an address by chance, so only addresses
-/// of code that saves LR count; functions that do not save it are missed.
-fn function_pointers(modules: &[Module]) -> BTreeSet<(usize, u32)> {
+/// Every word in code or data that could be the address of ARM code, such as
+/// a vtable entry, with the modules it can mean.
+fn stored_addresses(modules: &[Module]) -> BTreeSet<(usize, u32)> {
     let mut found = BTreeSet::new();
     for (index, module) in modules.iter().enumerate() {
         for word in module.code.as_chunks().0 {
             let addr = u32::from_le_bytes(*word);
-            if addr % 4 != 0 {
-                continue;
-            }
-            for target in lookup(modules, index, addr) {
-                if modules[target].word(addr).is_some_and(|word| saves_lr(addr, word)) {
-                    found.insert((target, addr));
-                }
+            if addr % 4 == 0 {
+                found.extend(lookup(modules, index, addr).into_iter().map(|target| (target, addr)));
             }
         }
     }
@@ -158,19 +179,24 @@ fn label(module: &Module) -> String {
 mod tests {
     use super::*;
 
-    /// A stored address counts only if the code there saves LR.
+    /// Stored addresses lead to functions, with or without `push {lr}`, but
+    /// not to data or into the middle of a known function.
     #[test]
     fn finds_stored_function_addresses() {
-        let words: [u32; 6] = [
-            0xE92D_4010, // 0x1000: push {r4, lr}
-            0xE52D_E004, // 0x1004: push {lr}
-            0xE92D_0010, // 0x1008: push {r4}
-            0x0000_1000,
+        let words: [u32; 9] = [
+            0xE12F_FF1E, // 0x1000: bx lr, the entry
+            0xE92D_4010, // 0x1004: push {r4, lr}
+            0xE8BD_8010, // 0x1008: pop {r4, pc}
+            0xE12F_FF1E, // 0x100c: bx lr
+            0xFFFF_FFFF, // 0x1010: data
             0x0000_1004,
             0x0000_1008,
+            0x0000_100C,
+            0x0000_1010,
         ];
         let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let modules = [Module { overlay: None, base: 0x1000, code }];
-        assert_eq!(function_pointers(&modules), BTreeSet::from([(0, 0x1000), (0, 0x1004)]));
+        let found: Vec<u32> = find_functions(&modules, 0x1000).iter().map(|f| f.addr).collect();
+        assert_eq!(found, [0x1000, 0x1004, 0x100C]);
     }
 }

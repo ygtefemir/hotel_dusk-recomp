@@ -11,3 +11,7 @@ publish = false
 hd-arm = { path = "crates/hd-arm" }
 hd-format = { path = "crates/hd-format" }
 hd-rom = { path = "crates/hd-rom" }
+
+# The translated code calls the runtime for every memory access
+[profile.dev.package.hd-runtime]
+opt-level = 2

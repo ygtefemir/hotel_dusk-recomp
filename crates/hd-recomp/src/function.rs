@@ -59,10 +59,10 @@ pub fn trace(code: &[u8], base: u32, entry: u32) -> Trace {
         if let Op::Branch { link: false, target } = instr.op {
             pending.push(target);
         }
-        if instr.cond != Cond::Al || !ends_flow(&instr.op) {
+        found.insert(addr, instr);
+        if instr.cond != Cond::Al || !ends_flow(&instr.op) || is_register_call(&found, addr) {
             pending.push(addr + instr_size(entry));
         }
-        found.insert(addr, instr);
     }
     Trace { function: found, problems }
 }
@@ -167,6 +167,18 @@ pub fn literal_target(function: &Function, addr: u32, reg: Reg) -> Option<u32> {
     }
 }
 
+/// Whether the instruction at `addr` is a call to the address in a register:
+/// `blx`, or the older `mov lr, pc` followed by `bx`.
+pub fn is_register_call(function: &Function, addr: u32) -> bool {
+    let (pc, lr) = (Reg(15), Reg(14));
+    let Some(Instr { cond, op: Op::BranchReg { link, .. } }) = function.get(&addr) else {
+        return false;
+    };
+    let operand = Operand::Reg(pc, Shift::Imm(ShiftKind::Lsl, 0));
+    let save = Op::Alu { op: AluOp::Mov, set_flags: false, rd: lr, rn: Reg(0), operand };
+    *link || function.get(&(addr - 4)) == Some(&Instr { cond: *cond, op: save })
+}
+
 /// Whether execution never continues at the next instruction.
 fn ends_flow(op: &Op) -> bool {
     match *op {
@@ -221,7 +233,7 @@ mod tests {
         ]);
         let found = discover(&code, BASE, BASE + 4).unwrap();
         let c = emit("f", BASE + 4, &found, |_| None).unwrap();
-        assert!(c.contains("(void)mem;\n    goto L_00001004;\n"), "{c}");
+        assert!(c.contains("enter(cpu, mem, 0x1004u);\n    goto L_00001004;\n"), "{c}");
     }
 
     /// Both forms of the bounds check give the number of cases; anything that
@@ -268,7 +280,7 @@ mod tests {
     }
 
     /// Calls check where they return to, a final `bx` returns for its caller,
-    /// and a `bx` with a new LR is neither.
+    /// and a `bx` with a new LR continues at that address.
     #[test]
     fn translates_register_jumps() {
         let c = |words: &[u32]| emit("f", BASE, &trace(&code(words), BASE, BASE).function, |_| None);
@@ -276,7 +288,10 @@ mod tests {
         assert!(call.contains("target = cpu->r[3]; cpu->r[14] = 0x1004u; call_indirect(cpu, mem, target); check_return(cpu, 0x1004u);"), "{call}");
         let jump = c(&[0xE12F_FF13]).unwrap(); // bx r3
         assert!(jump.contains("{ call_indirect(cpu, mem, cpu->r[3]); return; }"), "{jump}");
-        assert!(c(&[0xE1A0_E00F, 0xE12F_FF13]).is_err()); // mov lr, pc; bx r3
+        let old_call = c(&[0xE1A0_E00F, 0xE12F_FF13, 0xE12F_FF1E]).unwrap(); // mov lr, pc; bx r3; bx lr
+        assert!(old_call.contains("check_return(cpu, 0x1008u);"), "{old_call}");
+        let detour = c(&[0xE59F_E000, 0xE12F_FF13]).unwrap(); // ldr lr, [pc]; bx r3
+        assert!(detour.contains("cpu->r[3]); call_indirect(cpu, mem, cpu->r[15]); return;"), "{detour}");
     }
 
     /// An odd entry is Thumb code, and calls to it use the odd address.
@@ -304,8 +319,8 @@ mod tests {
         let outside = discover(&code(&[0xE1A0_0000]), BASE, BASE).unwrap_err();
         assert!(outside.contains("0x00001004"), "{outside}");
 
-        // swi 0; bx lr
-        let found = discover(&code(&[0xEF00_0000, 0xE12F_FF1E]), BASE, BASE).unwrap();
+        // bkpt; bx lr
+        let found = discover(&code(&[0xE120_0070, 0xE12F_FF1E]), BASE, BASE).unwrap();
         let unsupported = emit("f", BASE, &found, |_| None).unwrap_err();
         assert!(unsupported.contains("0x00001000"), "{unsupported}");
     }

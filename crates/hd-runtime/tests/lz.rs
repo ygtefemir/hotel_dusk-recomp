@@ -11,21 +11,21 @@ const CHECK_HEADER: u32 = 0x01FF_C148;
 /// R0 = state, R1 = output, R2 = data, R3 = byte budget. Returns the number
 /// of input bytes left in R0.
 const STEP: u32 = 0x01FF_C278;
-const STATE: u32 = 0x0210_0000;
-const WINDOW: u32 = 0x0211_0000;
-const SOURCE: u32 = 0x0220_0000;
-const OUTPUT: u32 = 0x0230_0000;
-const STACK_TOP: u32 = 0x027E_4000;
+const STATE: u32 = 0x0200_0000;
+const STACK_TOP: u32 = 0x0200_1000;
+const WINDOW: u32 = 0x0201_0000;
+const SOURCE: u32 = 0x0203_0000;
+const OUTPUT: u32 = 0x0210_0000;
+const RAM_END: u32 = 0x0240_0000;
 
-/// Memory with overlay 0 and its zeroed globals, or `None` without a ROM.
+/// Memory with overlay 0, everything else zero, or `None` without a ROM.
 fn memory() -> Option<Memory> {
-    let Ok(mut overlay) = std::fs::read("../../extracted/overlay_00.bin") else {
+    let Ok(overlay) = std::fs::read("../../extracted/overlay_00.bin") else {
         eprintln!("skipped: run hd-recomp --extract first");
         return None;
     };
-    overlay.resize(overlay.len() + 0x100, 0);
     let mut mem = Memory::default();
-    mem.add(OVERLAY, overlay);
+    mem.load(OVERLAY, &overlay);
     mem.overlays.push(0);
     Some(mem)
 }
@@ -42,17 +42,15 @@ fn check_header(mem: &mut Memory) -> u32 {
 /// once to set up, then in steps until no input is left.
 fn game_decompress(data: &[u8], budget: u32) -> Option<Vec<u8>> {
     let mut mem = memory()?;
-    mem.add(SOURCE, data.to_vec());
+    assert!(SOURCE as usize + data.len() <= OUTPUT as usize, "input too large for this test");
+    mem.load(SOURCE, data);
     let size = check_header(&mut mem);
     assert_ne!(size, 0, "header rejected");
+    assert!(OUTPUT + size <= RAM_END, "output too large for this test");
 
-    mem.add(STATE, vec![0; 0x10]);
-    mem.add(WINDOW, vec![0; 0x10102]);
-    mem.add(OUTPUT, vec![0; size as usize]);
-    mem.add(STACK_TOP - 0x100, vec![0; 0x100]);
-    mem.write(STATE, &OUTPUT.to_le_bytes());
-    mem.write(STATE + 4, &SOURCE.to_le_bytes());
-    mem.write(STATE + 8, &WINDOW.to_le_bytes());
+    mem.write32(STATE, OUTPUT);
+    mem.write32(STATE + 4, SOURCE);
+    mem.write32(STATE + 8, WINDOW);
 
     let mut step = |budget: u32| {
         let mut cpu = Cpu::default();
@@ -71,7 +69,7 @@ fn game_decompress(data: &[u8], budget: u32) -> Option<Vec<u8>> {
         assert!(now < left, "no progress, {now} bytes left");
         left = now;
     }
-    Some(mem.slice(OUTPUT, size as usize).to_vec())
+    Some(mem.dump(OUTPUT, size as usize))
 }
 
 /// Valid compressed data made of pseudo-random literals and copies, at least
@@ -140,7 +138,7 @@ fn header_check() {
         let mut data = good.clone();
         data[changed] ^= 0x40;
         let Some(mut mem) = memory() else { return };
-        mem.add(SOURCE, data);
+        mem.load(SOURCE, &data);
         assert_eq!(check_header(&mut mem), expected, "byte {changed} changed");
     }
 }

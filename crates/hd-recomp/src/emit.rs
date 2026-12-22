@@ -3,7 +3,7 @@
 //! Every instruction becomes its own block of C. Anything not handled here is
 //! an error: a silently skipped instruction would be very hard to find later.
 
-use crate::function::{Function, jump_table};
+use crate::function::{Function, is_register_call, jump_table};
 use hd_arm::*;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -31,7 +31,7 @@ pub fn emit(
         .collect();
 
     let mut out = format!("void {name}(Cpu *cpu, Memory *mem) {{\n");
-    let _ = writeln!(out, "    (void)mem;");
+    let _ = writeln!(out, "    enter(cpu, mem, {entry:#x}u);");
     let entry = entry & !1;
     // Code is laid out by address, and a loop may lie before the entry
     if function.keys().next() != Some(&entry) {
@@ -106,12 +106,16 @@ fn body(
         | Op::MulHalf { .. }
         | Op::MulWordHalf { .. }
         | Op::MulHalfLong { .. } => multiply(op),
+        // A loop takes time, which is what lets the game wait for something
+        Op::Branch { link: false, target } if target <= addr => {
+            Ok(format!("spend(cpu, mem, {}); goto L_{target:08x};", (addr - target) / 4 + 1))
+        }
         Op::Branch { link: false, target } => Ok(format!("goto L_{target:08x};")),
         Op::Branch { link: true, target } => Ok(call(addr, target, callee)),
         Op::BranchThumb { target } => Ok(call(addr, target | 1, callee)),
         Op::BranchReg { rm: PC, .. } => Err("bx pc henüz desteklenmiyor".to_string()),
         Op::BranchReg { link: false, rm: LR } => Ok(RETURN.to_string()),
-        Op::BranchReg { link: true, rm } => {
+        Op::BranchReg { rm, .. } if is_register_call(function, addr) => {
             let next = addr + 4;
             Ok(format!(
                 "uint32_t target = {}; cpu->r[14] = {next:#x}u; \
@@ -119,11 +123,41 @@ fn body(
                 read(rm, 0)
             ))
         }
-        Op::BranchReg { link: false, .. } if replaces_lr(function, addr) => {
-            Err("lr'yi değiştirip bx ile atlama henüz desteklenmiyor".to_string())
+        // The target returns to the address in LR instead of our caller
+        Op::BranchReg { link: false, rm } if replaces_lr(function, addr) => {
+            Ok(format!("call_indirect(cpu, mem, {}); call_indirect(cpu, mem, cpu->r[15]); return;", read(rm, 0)))
         }
         // The last act of a function: whatever it jumps to returns for it
         Op::BranchReg { link: false, rm } => Ok(format!("call_indirect(cpu, mem, {}); return;", read(rm, 0))),
+        Op::Clz { rd, rm } => Ok(format!("{} = clz({});", read(rd, 0), read(rm, 0))),
+        Op::Swap { byte, rd, rm, rn } => {
+            let (load, store) = if byte { ("mem_read8", "mem_write8") } else { ("load32", "store32") };
+            Ok(format!(
+                "uint32_t addr = {}; uint32_t value = {load}(mem, addr); {store}(mem, addr, {}); {} = value;",
+                read(rn, 0),
+                read(rm, 0),
+                read(rd, 0)
+            ))
+        }
+        Op::Mrs { spsr, rd } => Ok(format!("{} = read_psr(cpu, {});", read(rd, 0), spsr as u8)),
+        Op::Msr { spsr, fields, source } => {
+            let value = match source {
+                MsrSource::Imm(value) => format!("{value:#x}u"),
+                MsrSource::Reg(rm) => read(rm, 0),
+            };
+            Ok(format!("write_psr(cpu, {}, {fields}, {value});", spsr as u8))
+        }
+        // Registers of CP15 are named by three numbers: CRn, CRm, op2
+        Op::Coproc { load, cp: 15, op1: 0, rd, crn, crm, op2 } if rd != PC => Ok(if load {
+            format!("{} = cp15_read(mem, {crn}, {crm}, {op2});", read(rd, 0))
+        } else {
+            format!("cp15_write(cpu, mem, {crn}, {crm}, {op2}, {});", read(rd, 0))
+        }),
+        Op::Swi { comment } => {
+            // ARM code has the function number in the top byte of the comment
+            let number = if comment > 0xFF { comment >> 16 } else { comment };
+            Ok(format!("bios_call(cpu, mem, {number});"))
+        }
         _ => Err(format!("{} henüz desteklenmiyor", family(op))),
     }
 }
@@ -153,12 +187,8 @@ fn replaces_lr(function: &Function, addr: u32) -> bool {
 fn family(op: &Op) -> &'static str {
     match op {
         Op::Saturating { .. } => "doygun toplama",
-        Op::Clz { .. } => "clz",
-        Op::Swap { .. } => "swp",
-        Op::Mrs { .. } | Op::Msr { .. } => "durum register'ı (mrs/msr)",
         Op::Coproc { .. } => "coprocessor (mcr/mrc)",
         Op::Preload { .. } => "pld",
-        Op::Swi { .. } => "BIOS çağrısı (swi)",
         Op::Bkpt { .. } => "bkpt",
         _ => "kullanıcı modu erişimi",
     }

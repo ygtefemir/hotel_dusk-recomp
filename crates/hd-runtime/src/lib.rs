@@ -1,19 +1,12 @@
-//! Runs the generated C code: CPU state, memory and calls by address.
+//! Runs the generated C code: CPU state, memory, hardware and calls by address.
 
+mod cpu;
 mod dispatch;
+mod io;
 mod memory;
+pub mod report;
+mod system;
 
+pub use cpu::Cpu;
 pub use dispatch::call;
 pub use memory::Memory;
-
-/// ARM registers and flags. Must match `Cpu` in `include/hd_runtime.h`.
-#[repr(C)]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Cpu {
-    pub r : [u32; 16],
-    pub n : u8,
-    pub z : u8,
-    pub c : u8,
-    pub v : u8,
-    pub q : u8,
-}

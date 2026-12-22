@@ -8,6 +8,8 @@
 typedef struct {
     uint32_t r[16];
     uint8_t n, z, c, v, q; /* flags, each 0 or 1 */
+    int32_t budget; /* instructions left until tick() is due */
+    /* more fields follow that only Rust uses */
 } Cpu;
 
 typedef struct Memory Memory;
@@ -26,6 +28,25 @@ void call_indirect(Cpu *cpu, Memory *mem, uint32_t addr);
 /* Stops the program: a call did not return to the instruction after it. */
 void bad_return(uint32_t expected, uint32_t actual);
 
+/* Called when the budget is used up: lets time pass in the hardware. */
+void tick(Cpu *cpu, Memory *mem);
+
+/* Status registers; the 4 bits of `fields` select the bytes to write. */
+uint32_t read_psr(const Cpu *cpu, uint32_t spsr);
+void write_psr(Cpu *cpu, uint32_t spsr, uint32_t fields, uint32_t value);
+
+/* System control coprocessor. */
+uint32_t cp15_read(Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2);
+void cp15_write(Cpu *cpu, Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t value);
+
+/* SWI: runs a function of the BIOS. */
+void bios_call(Cpu *cpu, Memory *mem, uint32_t number);
+
+/* The functions entered most recently, for error reports. */
+#define TRACE_SIZE 32
+extern uint32_t hd_trace[TRACE_SIZE];
+extern uint32_t hd_trace_count;
+
 /* Stops the program: the function needs something hd-recomp cannot translate. */
 void untranslated(uint32_t addr);
 
@@ -43,6 +64,28 @@ extern const uint32_t hd_function_count;
 /* Every translated function leaves the address it returned to in R15. */
 static inline void check_return(const Cpu *cpu, uint32_t expected) {
     if (cpu->r[15] != expected) bad_return(expected, cpu->r[15]);
+}
+
+/* Accounts for roughly this many instructions. */
+static inline void spend(Cpu *cpu, Memory *mem, int32_t instructions) {
+    cpu->budget -= instructions;
+    if (cpu->budget < 0) tick(cpu, mem);
+}
+
+/* First statement of every translated function. */
+static inline void enter(Cpu *cpu, Memory *mem, uint32_t addr) {
+    hd_trace[hd_trace_count++ % TRACE_SIZE] = addr;
+    spend(cpu, mem, 8);
+}
+
+/* Number of zero bits above the highest set bit. */
+static inline uint32_t clz(uint32_t value) {
+    uint32_t n = 32;
+    while (value) {
+        value >>= 1;
+        n--;
+    }
+    return n;
 }
 
 static inline uint32_t ror(uint32_t value, uint32_t n) {
