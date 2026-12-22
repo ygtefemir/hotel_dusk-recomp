@@ -1,9 +1,9 @@
 //! Walks the whole call graph and reports what still blocks translation.
 
 use crate::emit::unsupported;
-use crate::function::trace;
-use crate::modules::{Lookup, Module, lookup};
-use hd_arm::{Address, Cond, Index, Instr, Op, Reg, decode};
+use crate::function::{literal_target, trace};
+use crate::modules::{Module, lookup};
+use hd_arm::{Address, Cond, Index, Op, Reg, decode};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A missing feature and what it blocks.
@@ -38,15 +38,27 @@ pub fn scan(modules: &[Module], entry: u32) {
         let mut problems = found.problems;
         for (&at, instr) in &found.function {
             problems.extend(unsupported(&found.function, at).map(|reason| (at, reason)));
-            if let Op::Branch { link: true, target } = instr.op {
-                match lookup(modules, index, target) {
-                    Lookup::Module(callee) => {
-                        if seen.insert((callee, target)) {
-                            pending.push((callee, target));
-                        }
-                    }
-                    Lookup::Ambiguous => problems.push((at, "hangi overlay'e gittiği belirsiz çağrı".to_string())),
-                    Lookup::NoCode => problems.push((at, "kod olmayan adrese çağrı".to_string())),
+            let target = match instr.op {
+                Op::Branch { link: true, target } => target,
+                Op::BranchReg { rm, .. } => match literal_target(&found.function, at, rm) {
+                    Some(literal) => module.word(literal).unwrap_or(0),
+                    None => continue, // only known at run time
+                },
+                _ => continue,
+            };
+            if target % 4 != 0 {
+                problems.push((at, "Thumb çağrısı henüz desteklenmiyor".to_string()));
+                continue;
+            }
+            let callees = lookup(modules, index, target);
+            if callees.is_empty() {
+                problems.push((at, "kod olmayan adrese çağrı".to_string()));
+            }
+            for &callee in &callees {
+                // Not every overlay at the address has a function there
+                let real = callees.len() == 1 || modules[callee].word(target).is_some_and(|w| saves_lr(target, w));
+                if real && seen.insert((callee, target)) {
+                    pending.push((callee, target));
                 }
             }
         }
@@ -93,10 +105,10 @@ fn function_pointers(modules: &[Module]) -> BTreeSet<(usize, u32)> {
             if addr % 4 != 0 {
                 continue;
             }
-            if let Lookup::Module(target) = lookup(modules, index, addr)
-                && modules[target].word(addr).and_then(|word| decode(addr, word)).is_some_and(|i| saves_lr(&i))
-            {
-                found.insert((target, addr));
+            for target in lookup(modules, index, addr) {
+                if modules[target].word(addr).is_some_and(|word| saves_lr(addr, word)) {
+                    found.insert((target, addr));
+                }
             }
         }
     }
@@ -104,9 +116,12 @@ fn function_pointers(modules: &[Module]) -> BTreeSet<(usize, u32)> {
 }
 
 /// `push {.., lr}`, which is either STMDB or a single store.
-fn saves_lr(instr: &Instr) -> bool {
+fn saves_lr(addr: u32, word: u32) -> bool {
     const SP: Reg = Reg(13);
     const LR: Reg = Reg(14);
+    let Some(instr) = decode(addr, word) else {
+        return false;
+    };
     instr.cond == Cond::Al
         && match instr.op {
             Op::Block { load: false, base: SP, regs, add: false, before: true, writeback: true, .. } => {

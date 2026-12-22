@@ -20,6 +20,28 @@ void mem_write8(Memory *mem, uint32_t addr, uint32_t value);
 void mem_write16(Memory *mem, uint32_t addr, uint32_t value);
 void mem_write32(Memory *mem, uint32_t addr, uint32_t value);
 
+/* Runs the function at a game address. LR must already be set. */
+void call_indirect(Cpu *cpu, Memory *mem, uint32_t addr);
+
+/* Stops the program: a call did not return to the instruction after it. */
+void bad_return(uint32_t expected, uint32_t actual);
+
+/* A translated function. Must match the struct in src/dispatch.rs. */
+typedef struct {
+    int32_t overlay; /* -1 for code that is always loaded */
+    uint32_t address;
+    void (*run)(Cpu *cpu, Memory *mem);
+} Function;
+
+/* Defined by the generated code, sorted by address. */
+extern const Function hd_functions[];
+extern const uint32_t hd_function_count;
+
+/* Every translated function leaves the address it returned to in R15. */
+static inline void check_return(const Cpu *cpu, uint32_t expected) {
+    if (cpu->r[15] != expected) bad_return(expected, cpu->r[15]);
+}
+
 static inline uint32_t ror(uint32_t value, uint32_t n) {
     n &= 31;
     return n ? value >> n | value << (32 - n) : value;

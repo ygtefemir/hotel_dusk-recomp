@@ -141,6 +141,30 @@ fn compared_with(function: &Function, reg: Reg, end: u32) -> Option<(u32, u32)> 
     }
 }
 
+/// Address of the constant that `ldr reg, [pc, #offset]` loaded for the jump
+/// at `addr`, if nothing else wrote `reg` in between.
+pub fn literal_target(function: &Function, addr: u32, reg: Reg) -> Option<u32> {
+    let mut at = addr;
+    loop {
+        at = at.checked_sub(4)?;
+        match function.get(&at)?.op {
+            Op::Load { width: Width::Word, rd, addr: from, .. } if rd == reg => {
+                return match from {
+                    Address { base: Reg(15), offset: Offset::Imm(offset), add: true, index: Index::Offset } => {
+                        Some(at + 8 + offset as u32)
+                    }
+                    _ => None,
+                };
+            }
+            Op::Alu { op, rd, .. } if op.is_compare() || (rd != reg && rd != Reg(15)) => {}
+            Op::Load { rd, .. } if rd != Reg(15) => {}
+            Op::Store { .. } | Op::Mul { .. } => {}
+            Op::Block { load, regs, .. } if !load || regs >> reg.0 & 1 == 0 => {}
+            _ => return None,
+        }
+    }
+}
+
 /// Whether execution never continues at the next instruction.
 fn ends_flow(op: &Op) -> bool {
     match *op {
@@ -215,6 +239,33 @@ mod tests {
         let mut bypassed = unsigned;
         bypassed[4] = 0xEAFF_FFFC; // case 0: b 0x1008
         assert_eq!(table(&bypassed, 0x1008), None);
+    }
+
+    /// `bx` through a constant is a known jump, unless the register changes.
+    #[test]
+    fn finds_constant_jump_targets() {
+        let target = |words: &[u32], addr| {
+            literal_target(&trace(&code(words), BASE, BASE).function, addr, Reg(12))
+        };
+        // ldr r12, [pc]; mov r0, #0; bx r12
+        let mut words = [0xE59F_C000, 0xE3A0_0000, 0xE12F_FF1C, 0x1234];
+        assert_eq!(target(&words, 0x1008), Some(0x1008));
+        words[1] = 0xE3A0_C000; // mov r12, #0
+        assert_eq!(target(&words, 0x1008), None);
+        words[1] = 0xE590_C000; // ldr r12, [r0]
+        assert_eq!(target(&words, 0x1008), None);
+    }
+
+    /// Calls check where they return to, a final `bx` returns for its caller,
+    /// and a `bx` with a new LR is neither.
+    #[test]
+    fn translates_register_jumps() {
+        let c = |words: &[u32]| emit("f", BASE, &trace(&code(words), BASE, BASE).function, |_| None);
+        let call = c(&[0xE12F_FF33, 0xE12F_FF1E]).unwrap(); // blx r3; bx lr
+        assert!(call.contains("target = cpu->r[3]; cpu->r[14] = 0x1004u; call_indirect(cpu, mem, target); check_return(cpu, 0x1004u);"), "{call}");
+        let jump = c(&[0xE12F_FF13]).unwrap(); // bx r3
+        assert!(jump.contains("{ call_indirect(cpu, mem, cpu->r[3]); return; }"), "{jump}");
+        assert!(c(&[0xE1A0_E00F, 0xE12F_FF13]).is_err()); // mov lr, pc; bx r3
     }
 
     /// Unknown words, leaving the code and unsupported instructions are errors

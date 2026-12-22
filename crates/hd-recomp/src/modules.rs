@@ -28,16 +28,6 @@ impl Module {
     }
 }
 
-/// Outcome of looking up an address used by some module.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Lookup {
-    /// Index of the only module it can be in.
-    Module(usize),
-    /// Several overlays share the address; the loaded one is known at run time.
-    Ambiguous,
-    NoCode,
-}
-
 pub fn load(
     rom: &[u8],
     header: &Header,
@@ -65,22 +55,15 @@ pub fn load(
     Ok(modules)
 }
 
-/// Finds the module that `addr` means in code of module `from`. Modules that
-/// overlap `from` cannot be loaded at the same time, so they are left out.
-pub fn lookup(modules: &[Module], from: usize, addr: u32) -> Lookup {
+/// Finds the modules that `addr` can mean in code of module `from`. Modules
+/// that overlap `from` cannot be loaded at the same time, so they are left out.
+/// Several results are overlays; which one is loaded is known at run time.
+pub fn lookup(modules: &[Module], from: usize, addr: u32) -> Vec<usize> {
     if modules[from].contains(addr) {
-        return Lookup::Module(from);
+        return vec![from];
     }
-    let mut candidates = modules
-        .iter()
-        .enumerate()
-        .filter(|(_, module)| module.contains(addr) && !module.overlaps(&modules[from]))
-        .map(|(index, _)| index);
-    match (candidates.next(), candidates.next()) {
-        (Some(only), None) => Lookup::Module(only),
-        (Some(_), Some(_)) => Lookup::Ambiguous,
-        (None, _) => Lookup::NoCode,
-    }
+    let possible = |module: &Module| module.contains(addr) && !module.overlaps(&modules[from]);
+    (0..modules.len()).filter(|&index| possible(&modules[index])).collect()
 }
 
 #[cfg(test)]
@@ -96,12 +79,12 @@ mod tests {
             module(Some(1), 0x2000, 0x100),
             module(Some(2), 0x2000, 0x200),
         ];
-        assert_eq!(lookup(&modules, 0, 0x10FC), Lookup::Module(0));
-        assert_eq!(lookup(&modules, 0, 0x1100), Lookup::NoCode);
-        assert_eq!(lookup(&modules, 0, 0x2000), Lookup::Ambiguous);
-        assert_eq!(lookup(&modules, 0, 0x2100), Lookup::Module(2)); // past the end of 1
-        assert_eq!(lookup(&modules, 1, 0x2000), Lookup::Module(1));
-        assert_eq!(lookup(&modules, 1, 0x2100), Lookup::NoCode); // 2 replaces 1
-        assert_eq!(lookup(&modules, 2, 0x1000), Lookup::Module(0));
+        assert_eq!(lookup(&modules, 0, 0x10FC), [0]);
+        assert_eq!(lookup(&modules, 0, 0x1100), [0; 0]);
+        assert_eq!(lookup(&modules, 0, 0x2000), [1, 2]);
+        assert_eq!(lookup(&modules, 0, 0x2100), [2]); // past the end of 1
+        assert_eq!(lookup(&modules, 1, 0x2000), [1]);
+        assert_eq!(lookup(&modules, 1, 0x2100), [0; 0]); // 2 replaces 1
+        assert_eq!(lookup(&modules, 2, 0x1000), [0]);
     }
 }

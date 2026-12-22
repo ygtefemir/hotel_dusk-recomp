@@ -5,6 +5,8 @@
 #[derive(Default)]
 pub struct Memory {
     blocks : Vec<(u32, Vec<u8>)>,
+    /// Ids of the overlays whose code is in memory right now.
+    pub overlays : Vec<u32>,
 }
 
 impl Memory {

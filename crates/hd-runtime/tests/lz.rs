@@ -3,9 +3,14 @@
 //! only exist after running hd-recomp on a ROM.
 #![cfg(has_generated)]
 
-use hd_runtime::{Cpu, Memory, call, generated};
+use hd_runtime::{Cpu, Memory, call};
 
 const OVERLAY: u32 = 0x01FF_A5A0;
+/// Header check: R1 = data, returns the unpacked size or 0 in R0.
+const CHECK_HEADER: u32 = 0x01FF_C148;
+/// R0 = state, R1 = output, R2 = data, R3 = byte budget. Returns the number
+/// of input bytes left in R0.
+const STEP: u32 = 0x01FF_C278;
 const STATE: u32 = 0x0210_0000;
 const WINDOW: u32 = 0x0211_0000;
 const SOURCE: u32 = 0x0220_0000;
@@ -21,6 +26,7 @@ fn memory() -> Option<Memory> {
     overlay.resize(overlay.len() + 0x100, 0);
     let mut mem = Memory::default();
     mem.add(OVERLAY, overlay);
+    mem.overlays.push(0);
     Some(mem)
 }
 
@@ -28,7 +34,7 @@ fn memory() -> Option<Memory> {
 fn check_header(mem: &mut Memory) -> u32 {
     let mut cpu = Cpu::default();
     cpu.r[1] = SOURCE;
-    call(generated::ov00_01ffc148, &mut cpu, mem);
+    call(CHECK_HEADER, &mut cpu, mem);
     cpu.r[0]
 }
 
@@ -53,7 +59,7 @@ fn game_decompress(data: &[u8], budget: u32) -> Option<Vec<u8>> {
         cpu.r[..4].copy_from_slice(&[STATE, OUTPUT, SOURCE, budget]);
         cpu.r[4..12].copy_from_slice(&[4, 5, 6, 7, 8, 9, 10, 11]);
         cpu.r[13] = STACK_TOP;
-        call(generated::ov00_01ffc278, &mut cpu, &mut mem);
+        call(STEP, &mut cpu, &mut mem);
         assert_eq!(cpu.r[4..12], [4, 5, 6, 7, 8, 9, 10, 11], "callee-saved registers");
         assert_eq!(cpu.r[13], STACK_TOP, "stack pointer");
         cpu.r[0]

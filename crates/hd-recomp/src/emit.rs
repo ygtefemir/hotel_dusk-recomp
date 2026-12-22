@@ -13,8 +13,8 @@ const LR: Reg = Reg(14);
 const SP: Reg = Reg(13);
 
 /// Emits `function`, which starts at `entry`, as a C function called `name`.
-/// `callee` gives the C name of the function at an address, if that function
-/// is translated too.
+/// `callee` gives the C name of the function at an address. If it has none,
+/// the function is looked up by address when the call is made.
 pub fn emit(
     name: &str,
     entry: u32,
@@ -107,12 +107,41 @@ fn body(
         | Op::MulHalfLong { .. } => multiply(op),
         Op::Branch { link: false, target } => Ok(format!("goto L_{target:08x};")),
         Op::Branch { link: true, target } => {
-            let name = callee(target).ok_or_else(|| format!("{target:#010x} henüz çevrilmedi"))?;
-            Ok(format!("cpu->r[14] = {:#x}u; {name}(cpu, mem);", addr + 4))
+            let call = match callee(target) {
+                Some(name) => format!("{name}(cpu, mem);"),
+                None => format!("call_indirect(cpu, mem, {target:#x}u);"),
+            };
+            let next = addr + 4;
+            Ok(format!("cpu->r[14] = {next:#x}u; {call} check_return(cpu, {next:#x}u);"))
         }
+        Op::BranchReg { rm: PC, .. } => Err("bx pc henüz desteklenmiyor".to_string()),
         Op::BranchReg { link: false, rm: LR } => Ok(RETURN.to_string()),
+        Op::BranchReg { link: true, rm } => {
+            let next = addr + 4;
+            Ok(format!(
+                "uint32_t target = {}; cpu->r[14] = {next:#x}u; \
+                 call_indirect(cpu, mem, target); check_return(cpu, {next:#x}u);",
+                read(rm, 0)
+            ))
+        }
+        Op::BranchReg { link: false, .. } if replaces_lr(function, addr) => {
+            Err("lr'yi değiştirip bx ile atlama henüz desteklenmiyor".to_string())
+        }
+        // The last act of a function: whatever it jumps to returns for it
+        Op::BranchReg { link: false, rm } => Ok(format!("call_indirect(cpu, mem, {}); return;", read(rm, 0))),
         _ => Err(format!("{} henüz desteklenmiyor", family(op))),
     }
+}
+
+/// Whether the code right before the jump at `addr` gives LR a new value, so
+/// that the target will not return to the caller of this function.
+fn replaces_lr(function: &Function, addr: u32) -> bool {
+    (1..=4).map_while(|n| function.get(&(addr - n * 4))).any(|instr| match instr.op {
+        Op::Alu { op, rd, .. } => rd == LR && !op.is_compare(),
+        Op::Load { rd, addr: from, .. } => rd == LR && from.base != SP,
+        Op::Branch { link, .. } | Op::BranchReg { link, .. } => link,
+        _ => false,
+    })
 }
 
 /// Groups instructions that need the same feature, for error messages.
@@ -122,8 +151,6 @@ fn family(op: &Op) -> &'static str {
         Op::Clz { .. } => "clz",
         Op::Swap { .. } => "swp",
         Op::BranchThumb { .. } => "Thumb çağrısı",
-        Op::BranchReg { link: true, .. } => "register'dan çağrı (blx)",
-        Op::BranchReg { link: false, .. } => "register'a atlama (bx)",
         Op::Mrs { .. } | Op::Msr { .. } => "durum register'ı (mrs/msr)",
         Op::Coproc { .. } => "coprocessor (mcr/mrc)",
         Op::Preload { .. } => "pld",
