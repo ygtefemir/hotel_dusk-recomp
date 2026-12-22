@@ -558,6 +558,12 @@ fn facing(vertices : &[Vertex]) -> i128 {
 fn clip(mut vertices : Vec<Vertex>) -> Vec<Vertex> {
     for (axis, sign) in [(2, 1), (2, -1), (0, 1), (0, -1), (1, 1), (1, -1)] {
         let distance = |vertex : &Vertex| vertex.place[3] as i64 - sign * vertex.place[axis] as i64;
+        // Both numbers are rounded; one unit between them would leave the last
+        // line or column of the screen empty
+        let at_border = |mut vertex : Vertex| {
+            vertex.place[axis] = sign as i32 * vertex.place[3];
+            vertex
+        };
         let mut result = Vec::with_capacity(vertices.len() + 1);
         for (n, vertex) in vertices.iter().enumerate() {
             let next = &vertices[(n + 1) % vertices.len()];
@@ -567,9 +573,9 @@ fn clip(mut vertices : Vec<Vertex>) -> Vec<Vertex> {
             }
             // Always from inside to outside, so that neighbours get the same
             if here >= 0 && there < 0 {
-                result.push(cut(vertex, next, here, there));
+                result.push(at_border(cut(vertex, next, here, there)));
             } else if here < 0 && there >= 0 {
-                result.push(cut(next, vertex, there, here));
+                result.push(at_border(cut(next, vertex, there, here)));
             }
         }
         vertices = result;
@@ -696,6 +702,19 @@ mod tests {
         };
         // 32 and 16; twice as much; 1/2 and 1/4 times two, in 16ths, added
         assert_eq!([0, 1, 2, 3].map(|mode| place(&mut geometry, mode)), [[32, 16], [64, 16], [48, 16], [40, 16]]);
+    }
+
+    /// A tilted wall that covers the whole view reaches exactly to its four
+    /// corners after the cut, whatever the numbers are.
+    #[test]
+    fn cut_at_the_border() {
+        for n in 0..50 {
+            let vertex = |x : i32, y : i32, w : i32| Vertex { place : [x, y, 0, w], values : [0; 5] };
+            let (near, far) = (4097 + n * 37, 9001 + n * 101);
+            let wall = clip(vec![vertex(-70001, 60013, near), vertex(-70001, -60013, near), vertex(90007, -80021, far), vertex(90007, 80021, far)]);
+            assert_eq!(wall.len(), 4);
+            assert!(wall.iter().all(|vertex| [0, 1].map(|n| vertex.place[n].abs()) == [vertex.place[3]; 2]), "{wall:?}");
+        }
     }
 
     /// Boxes and points can be tested without drawing them.
