@@ -1,5 +1,6 @@
 //! The clock of the console, which only the ARM7 can read.
 
+use super::Reply;
 use crate::Memory;
 use chrono::{Datelike, NaiveDateTime, Timelike};
 
@@ -12,12 +13,12 @@ const TIME : u32 = 0x027F_FDEC;
 /// The only request the game makes, at 0x020ccbe0.
 const READ_DATE_AND_TIME : u32 = 0x10;
 
-/// Answers a request with `now`. None if the request is not known.
-pub fn answer(mem : &mut Memory, data : u32, now : NaiveDateTime) -> Option<u32> {
+/// Answers a request with `now`.
+pub(super) fn answer(mem : &mut Memory, data : u32, now : NaiveDateTime) -> Reply {
     // Bits 8-14 are the command; the answer repeats it, with 0 (success) below
     let command = (data >> 8) & 0x7F;
     if command != READ_DATE_AND_TIME {
-        return None;
+        return Reply::Unknown;
     }
     let weekday = now.weekday().num_days_from_monday(); // the game works it out itself
     let date = [bcd(now.year() as u32 % 100), bcd(now.month()), bcd(now.day()), weekday as u8];
@@ -25,7 +26,7 @@ pub fn answer(mem : &mut Memory, data : u32, now : NaiveDateTime) -> Option<u32>
     let time = [bcd(now.hour()) | afternoon, bcd(now.minute()), bcd(now.second()), 0];
     mem.write32(DATE, u32::from_le_bytes(date));
     mem.write32(TIME, u32::from_le_bytes(time));
-    Some(command << 8)
+    Reply::Send(command << 8)
 }
 
 /// Each decimal digit takes 4 bits. GBATEK, "DS Real-Time Clock (RTC)", "Date
@@ -44,7 +45,7 @@ mod tests {
     fn date_and_time_are_decimal_digits() {
         let mut mem = Memory::default();
         let now = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap().and_hms_opt(23, 59, 8).unwrap();
-        assert_eq!(answer(&mut mem, 0x1000, now), Some(0x1000));
+        assert_eq!(answer(&mut mem, 0x1000, now), Reply::Send(0x1000));
         assert_eq!((mem.read32(DATE), mem.read32(TIME)), (0x0331_1226, 0x0008_5963));
     }
 
@@ -52,7 +53,7 @@ mod tests {
     #[test]
     fn other_requests_have_no_answer() {
         let mut mem = Memory::default();
-        assert_eq!(answer(&mut mem, 0x2700, NaiveDateTime::default()), None);
+        assert_eq!(answer(&mut mem, 0x2700, NaiveDateTime::default()), Reply::Unknown);
         assert_eq!(mem.read32(DATE), 0);
     }
 }

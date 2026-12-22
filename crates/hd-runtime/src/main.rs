@@ -1,6 +1,7 @@
 //! Starts the game from its entry point and reports how far it gets.
 
-use hd_runtime::{Card, Cpu, Memory, call, report};
+use hd_runtime::{Card, Cpu, Memory, Save, call, report};
+use std::path::Path;
 use std::process::ExitCode;
 
 /// Size of the ROM header in RAM. GBATEK, "DS Cartridge Header".
@@ -17,7 +18,7 @@ fn main() -> ExitCode {
         eprintln!("kullanım: hd-runtime <rom.nds> [en fazla kare sayısı]");
         return ExitCode::FAILURE;
     };
-    match std::fs::read(path).map_err(|e| format!("{path} okunamadı: {e}")).and_then(|rom| boot(rom, frames)) {
+    match start(Path::new(path), frames) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -26,9 +27,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// The saved games are in a file next to the ROM, with the same name.
+fn start(path : &Path, frames : u32) -> Result<(), String> {
+    let rom = std::fs::read(path).map_err(|e| format!("{} okunamadı: {e}", path.display()))?;
+    boot(rom, Save::open(path.with_extension("sav"))?, frames)
+}
+
 /// Fills memory the way the console does before it starts a game, then runs
 /// the game. GBATEK, "BIOS RAM Usage".
-fn boot(rom : Vec<u8>, frames : u32) -> Result<(), String> {
+fn boot(rom : Vec<u8>, save : Save, frames : u32) -> Result<(), String> {
     let header = hd_rom::init(&rom).ok_or("dosya header için çok kısa")?;
     // Possibly compressed; the game unpacks itself
     let arm9 = hd_rom::arm9(&rom, &header).ok_or("ARM9 ROM'un dışına taşıyor")?;
@@ -38,6 +45,7 @@ fn boot(rom : Vec<u8>, frames : u32) -> Result<(), String> {
     mem.load(0x027F_FE00, rom.get(..HEADER_SIZE).ok_or("dosya header için çok kısa")?);
     mem.write16(0x027F_FC40, 1); // started from a cartridge
     mem.io.card = Card::new(rom);
+    mem.arm7.save = save;
     // The game compares this with what the card answers later
     for addr in [0x027F_F800, 0x027F_FC00] {
         mem.write32(addr, mem.io.card.chip_id());

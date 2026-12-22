@@ -3,6 +3,9 @@
 # Copyrighted game files
 *.nds
 
+# Saved games
+*.sav
+
 # Files extracted from the ROM and recompiled code
 /extracted/
 /generated/

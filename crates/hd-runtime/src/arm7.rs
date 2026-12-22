@@ -2,6 +2,7 @@
 //! conversation with the ARM9 is played here.
 
 mod clock;
+pub mod save;
 mod sound;
 
 use crate::Memory;
@@ -22,6 +23,7 @@ pub struct Arm7 {
     /// Answers that did not fit into the queue yet.
     answers : VecDeque<u32>,
     sound : sound::Sound,
+    pub save : save::Save,
     /// What was already reported.
     seen : BTreeSet<String>,
 }
@@ -59,26 +61,37 @@ fn start_up(mem : &mut Memory) {
     }
 }
 
-/// Bits 0-4 of a message are the channel, bit 5 marks an error and the rest is
-/// data, as the game builds it at 0x020c7740.
+/// What a service does with a message.
+#[derive(Debug, PartialEq)]
+enum Reply {
+    /// Answers with this data.
+    Send(u32),
+    /// Needs no answer, or not yet.
+    Nothing,
+    /// The service does not know this request.
+    Unknown,
+}
+
+/// Bits 0-4 of a message are the channel and bits 6-31 data, as the game builds
+/// it at 0x020c7740. Bit 5 is a flag: for the clock it marks an error, while
+/// everything about the save chip has it set.
 fn handle(mem : &mut Memory, message : u32) {
-    let (channel, error, data) = (message & 0x1F, message >> 5 & 1, message >> 6);
-    let answer = match (channel, error) {
+    let (channel, flag, data) = (message & 0x1F, message >> 5 & 1, message >> 6);
+    let reply = match (channel, flag) {
         (sound::CHANNEL, 0) => {
             for command in sound::run_commands(mem, data) {
                 report(mem, format!("ses komutu {command:#04x}, çalınmıyor"));
             }
-            return;
+            Reply::Nothing
         }
         (clock::CHANNEL, 0) => clock::answer(mem, data, chrono::Local::now().naive_local()),
-        _ => None,
+        (save::CHANNEL, 1) => save::answer(mem, data),
+        _ => Reply::Unknown,
     };
-    match answer {
-        Some(data) => mem.arm7.answers.push_back(data << 6 | channel),
-        None => {
-            let error = if error == 1 { " (hata biti açık)" } else { "" };
-            report(mem, format!("kanal {channel:#04x} <- {data:#x}{error}, cevap yok"));
-        }
+    match reply {
+        Reply::Send(data) => mem.arm7.answers.push_back(data << 6 | flag << 5 | channel),
+        Reply::Nothing => {}
+        Reply::Unknown => report(mem, format!("kanal {channel:#04x} <- {data:#x} (5. bit {flag}), cevap yok")),
     }
 }
 
