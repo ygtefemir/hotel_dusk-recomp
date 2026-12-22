@@ -5,14 +5,18 @@ mod card;
 mod cpu;
 mod dispatch;
 mod dma;
+mod geometry;
 mod io;
 mod math;
 mod memory;
 mod overlays;
+mod raster;
 pub mod report;
 pub mod settings;
 mod system;
 mod threads;
+pub mod video;
+mod vram;
 
 pub use arm7::save::Save;
 pub use card::Card;

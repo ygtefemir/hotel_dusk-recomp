@@ -3,7 +3,7 @@
 //! Every instruction becomes its own block of C. Anything not handled here is
 //! an error: a silently skipped instruction would be very hard to find later.
 
-use crate::function::{Function, is_register_call, jump_table};
+use crate::function::{Function, is_register_call, jump_table, loop_entries};
 use hd_arm::*;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -28,6 +28,7 @@ pub fn emit(
             _ => None,
         })
         .chain(function.keys().filter_map(|&addr| jump_table(function, addr)).flat_map(|table| table.entries()))
+        .chain(function.keys().filter_map(|&addr| loop_entries(function, addr)).flatten())
         .collect();
 
     let mut out = format!("void {name}(Cpu *cpu, Memory *mem) {{\n");
@@ -94,6 +95,13 @@ fn body(
         let cases = table.cases().map(|(n, entry)| format!("case {n}: goto L_{entry:08x}; "));
         let index = read(table.index, addr + 8);
         return Ok(format!("switch ({index}) {{ {}default: bad_jump({addr:#x}u); }}", cases.collect::<String>()));
+    }
+    if let (Some(entries), Op::Alu { rn, operand: Operand::Reg(count, Shift::Imm(_, shift)), .. }) =
+        (loop_entries(function, addr), *op)
+    {
+        let cases = entries.iter().map(|entry| format!("case {entry:#x}u: goto L_{entry:08x}; "));
+        let target = format!("cpu->r[{}] - (cpu->r[{}] << {shift})", rn.0, count.0);
+        return Ok(format!("switch ({target}) {{ {}default: bad_jump({addr:#x}u); }}", cases.collect::<String>()));
     }
     match *op {
         Op::Alu { op, set_flags, rd, rn, operand } => alu(addr, op, set_flags, rd, rn, operand),

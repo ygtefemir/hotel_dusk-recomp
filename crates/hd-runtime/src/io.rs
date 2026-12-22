@@ -2,6 +2,7 @@
 //! remember what was written, and their first use is reported.
 
 use crate::card::Card;
+use crate::geometry::Geometry;
 use crate::math;
 use crate::report::current_function;
 use std::collections::{BTreeSet, VecDeque};
@@ -17,12 +18,16 @@ const DMA_END : u32 = BASE + 0xE0;
 const DMA_ENABLE : u16 = 1 << 15; // in the upper half of the control register
 /// Buttons, 0 while pressed. GBATEK, "GBA Keypad Input".
 const KEYINPUT : u32 = BASE + 0x130;
+pub const DISPCAPCNT : u32 = BASE + 0x64;
 const IPCSYNC : u32 = BASE + 0x180;
 const IPCFIFOCNT : u32 = BASE + 0x184;
 const IPCFIFOSEND : u32 = BASE + 0x188;
 const AUXSPICNT : u32 = BASE + 0x1A0;
 const ROMCTRL : u32 = BASE + 0x1A4;
 const CARD_COMMAND : u32 = BASE + 0x1A8;
+pub const VRAMCNT : u32 = BASE + 0x240;
+pub const VRAMCNT_END : u32 = BASE + 0x24A;
+pub const POWCNT1 : u32 = BASE + 0x304;
 const EXMEMCNT : u32 = BASE + 0x204;
 const IME : u32 = BASE + 0x208;
 const IE : u32 = BASE + 0x210;
@@ -38,6 +43,14 @@ const SQRTCNT : u32 = BASE + 0x2B0;
 const SQRT_RESULT : u32 = BASE + 0x2B4;
 const SQRT_PARAM : u32 = BASE + 0x2B8;
 const MATH_END : u32 = BASE + 0x2C0;
+
+// The 3D engine, see geometry.rs
+const GXFIFO : u32 = BASE + 0x400;
+const GX_PORTS : u32 = BASE + 0x440;
+const GXSTAT : u32 = BASE + 0x600;
+const DISP_1DOT_DEPTH : u32 = BASE + 0x610;
+const GX_END : u32 = BASE + 0x6A4;
+const GXFIFO_INTERRUPT : u32 = 21;
 
 const IPCFIFORECV : u32 = BASE + 0x10_0000;
 const CARD_DATA : u32 = BASE + 0x10_0010;
@@ -66,9 +79,13 @@ pub struct Io {
     /// What the ARM9 reads again when `to_arm9` is empty.
     last_received : u32,
     pub card : Card,
+    pub geometry : Geometry,
     /// A DMA channel that was just switched on; its transfer needs all memory,
     /// so `Memory` runs it.
     pub dma_start : Option<u32>,
+    /// Where the transformed backgrounds 2 and 3 of both engines start in the
+    /// next line: x and y, with 8 bits after the point.
+    pub references : [[[i32; 2]; 2]; 2],
     /// Registers that were already reported, with whether it was a write.
     seen : BTreeSet<(u32, bool)>,
     /// Report the first use of unknown registers.
@@ -86,7 +103,9 @@ impl Default for Io {
             to_arm9 : VecDeque::new(),
             last_received : 0,
             card : Card::default(),
+            geometry : Geometry::default(),
             dma_start : None,
+            references : Default::default(),
             seen : BTreeSet::new(),
             verbose : false,
             frame : 0,
@@ -99,7 +118,7 @@ impl Default for Io {
 }
 
 impl Io {
-    fn get(&self, addr : u32) -> u16 {
+    pub fn get(&self, addr : u32) -> u16 {
         let at = (addr - BASE) as usize;
         u16::from_le_bytes([self.registers[at], self.registers[at + 1]])
     }
@@ -140,6 +159,10 @@ impl Io {
             self.update_card(word.is_some());
             return word.unwrap_or(0);
         }
+        if (GXSTAT..GX_END).contains(&addr) {
+            let word = self.geometry.read(addr - BASE);
+            return word >> (addr % 4 * 8) & u32::MAX >> (32 - size * 8);
+        }
         let at = (addr - BASE) as usize;
         let bytes = self.registers.get(at..at + size as usize).unwrap_or(&[]);
         let value = bytes.iter().rev().fold(0, |value, &byte| value << 8 | byte as u32);
@@ -152,6 +175,7 @@ impl Io {
         match addr & !3 {
             IPCSYNC | IPCFIFOCNT => return self.write_ipc(addr, size, value),
             IPCFIFOSEND => return self.send(value),
+            GXFIFO..GX_END => return self.write_geometry(addr, size, value),
             _ => {}
         }
         let channel = (DMA..DMA_END).contains(&addr).then(|| (addr - DMA) / 12);
@@ -167,13 +191,72 @@ impl Io {
                 _ => byte,
             };
         }
+        if let Some((register, place)) = reference_registers().find(|(register, _)| *register == addr & !3) {
+            self.load_reference(register, place);
+        }
         if (DIVCNT..MATH_END).contains(&addr) {
             self.calculate();
+        }
+        if addr & !3 == IF {
+            self.request_geometry_interrupt();
         }
         self.dma_start = channel.filter(|&channel| !was_enabled && self.dma_enabled(channel));
         if addr & !3 == ROMCTRL {
             self.write_romctrl(addr % 4 + size == 4 && value >> (size * 8 - 1) == 1);
         }
+    }
+
+    fn write_geometry(&mut self, addr : u32, size : u32, value : u32) {
+        match addr & !3 {
+            GXFIFO..GX_PORTS => self.geometry.write_fifo(value),
+            GX_PORTS..GXSTAT => self.geometry.write_port((addr >> 2) as u8, value),
+            GXSTAT => {
+                // Only the bytes that are written change
+                let shift = addr % 4 * 8;
+                let written = u32::MAX >> (32 - size * 8) << shift;
+                let old = self.geometry.status() & !(1 << 15);
+                self.geometry.write_status(old & !written | value << shift);
+            }
+            DISP_1DOT_DEPTH => self.geometry.one_dot_depth = value & 0x7FFF,
+            _ => {}
+        }
+        self.request_geometry_interrupt();
+    }
+
+    /// This request comes back at once if its reason is still there.
+    fn request_geometry_interrupt(&mut self) {
+        if self.geometry.wants_interrupt() {
+            self.request_interrupt(GXFIFO_INTERRUPT);
+        }
+    }
+
+    /// The display capture is over.
+    pub fn capture_done(&mut self) {
+        self.set(DISPCAPCNT + 2, self.get(DISPCAPCNT + 2) & 0x7FFF);
+    }
+
+    /// Backgrounds 2 and 3 start again from their registers. GBATEK, "LCD I/O
+    /// BG Rotation/Scaling".
+    pub fn reload_references(&mut self) {
+        reference_registers().for_each(|(register, place)| self.load_reference(register, place));
+    }
+
+    fn load_reference(&mut self, register : u32, [engine, bg, axis] : [usize; 3]) {
+        self.references[engine][bg][axis] = (self.get32(register) << 4) as i32 >> 4; // 28 bits
+    }
+
+    /// Moves on to the next line, by the matrix fields for one step down.
+    pub fn advance_references(&mut self) {
+        for (register, [engine, bg, axis]) in reference_registers() {
+            let step = self.get((register & !0xF) + 2 + 4 * axis as u32) as i16;
+            let place = &mut self.references[engine][bg][axis];
+            *place = place.wrapping_add(step as i32);
+        }
+    }
+
+    /// The control registers of video memory banks A-I; WRAMCNT is in between.
+    pub fn vram_controls(&self) -> [u8; 9] {
+        [0, 1, 2, 3, 4, 5, 6, 8, 9].map(|n| self.registers[(VRAMCNT - BASE) as usize + n])
     }
 
     /// Results are there at once, so the busy bits are never set.
@@ -343,8 +426,8 @@ impl Io {
     }
 
     /// One more line of the screen is done. GBATEK, "LCD I/O Interrupts and
-    /// Status" and "DS Video Stuff".
-    pub fn next_line(&mut self) {
+    /// Status" and "DS Video Stuff". Returns the number of the new line.
+    pub fn next_line(&mut self) -> usize {
         let line = (self.get(VCOUNT) + 1) % LINES;
         self.set(VCOUNT, line);
         let status = self.get(DISPSTAT);
@@ -355,6 +438,8 @@ impl Io {
 
         if line == VBLANK_START {
             self.frame += 1;
+            self.geometry.vblank();
+            self.request_geometry_interrupt();
             if status & 8 != 0 {
                 self.request_interrupt(0);
             }
@@ -365,13 +450,17 @@ impl Io {
         if matches && status & 0x20 != 0 {
             self.request_interrupt(2);
         }
+        line as usize
     }
 
     fn report(&mut self, addr : u32, size : u32, write : bool, value : u32) {
-        let known = matches!(
+        // The registers of the 2D engines, see video.rs
+        let video = matches!(addr & !0x1003, 0x0400_0000 | 0x0400_0008..0x0400_0068 | 0x0400_006C);
+        let video = video || matches!(addr, 0x0400_0330..0x0400_03C0 | GXFIFO..GX_END);
+        let known = video || matches!(
             addr & !3,
             DISPSTAT | DMA..DMA_END | KEYINPUT | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | AUXSPICNT..0x0400_01B0 | IME | IE | IF
-                | DIVCNT..MATH_END
+                | DIVCNT..MATH_END | VRAMCNT..VRAMCNT_END | POWCNT1
         );
         if known || !self.verbose || !self.seen.insert((addr, write)) {
             return;
@@ -380,6 +469,15 @@ impl Io {
         let bits = size * 8;
         eprintln!("io  {addr:#010x} {arrow} {value:#x} ({bits} bit)  {:#010x} içinde", current_function());
     }
+}
+
+/// The registers BG2X to BG3Y of both engines, with their place in `references`.
+fn reference_registers() -> impl Iterator<Item = (u32, [usize; 3])> {
+    (0..8).map(|n| {
+        let place = [n >> 2, n >> 1 & 1, n & 1];
+        let offset = 0x28 + place[0] * 0x1000 + place[1] * 0x10 + place[2] * 4;
+        (BASE + offset as u32, place)
+    })
 }
 
 #[cfg(test)]
@@ -391,11 +489,11 @@ mod tests {
     #[test]
     fn vblank_status_and_interrupt() {
         let mut io = Io::default();
-        (0..192).for_each(|_| io.next_line());
+        (0..192).for_each(|_| _ = io.next_line());
         assert_eq!((io.read(VCOUNT, 2), io.read(DISPSTAT, 2) & 1, io.read(IF, 4)), (192, 1, 0));
 
         io.write(DISPSTAT, 2, 8);
-        (0..LINES).for_each(|_| io.next_line());
+        (0..LINES).for_each(|_| _ = io.next_line());
         assert_eq!((io.frame, io.read(IF, 4)), (2, 1));
         io.write(IF, 4, 2);
         assert_eq!(io.read(IF, 4), 1);
@@ -505,7 +603,7 @@ mod tests {
     fn line_match_uses_all_bits() {
         let mut io = Io::default();
         io.write(DISPSTAT, 2, 0x04A0); // line 0x104, interrupt enabled
-        (0..0x104).for_each(|_| io.next_line());
+        (0..0x104).for_each(|_| _ = io.next_line());
         assert_eq!((io.read(DISPSTAT, 2) >> 2 & 1, io.read(IF, 4)), (1, 4));
         io.next_line();
         assert_eq!(io.read(DISPSTAT, 2) >> 2 & 1, 0);

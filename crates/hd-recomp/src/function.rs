@@ -60,7 +60,7 @@ pub fn trace(code: &[u8], base: u32, entry: u32) -> Trace {
             pending.push(target);
         }
         found.insert(addr, instr);
-        if instr.cond != Cond::Al || !ends_flow(&instr.op) || is_register_call(&found, addr) {
+        if instr.cond != Cond::Al || !ends_flow(&instr.op) || is_register_call(&found, addr) || is_loop_entry(&found, addr) {
             pending.push(addr + instr_size(entry));
         }
     }
@@ -151,6 +151,40 @@ pub fn jump_table(function: &Function, addr: u32) -> Option<JumpTable> {
     });
     // PC reads as addr + 8. A huge limit means this is not a real switch
     (!bypassed && limit < 0x1000).then_some(JumpTable { index, first: addr + 8, len: limit + 1, stride })
+}
+
+/// The other way into an unrolled loop: from its end, whose address is a
+/// constant, back by as many steps as are needed.
+///
+/// ```text
+/// ldr rX, [pc, #offset]
+/// sub pc, rX, rY, lsl #n
+/// ```
+fn is_loop_entry(function: &Function, addr: u32) -> bool {
+    let Some(Instr { cond: Cond::Al, op: Op::Alu { op: AluOp::Sub, set_flags: false, rd: Reg(15), rn, operand } }) =
+        function.get(&addr)
+    else {
+        return false;
+    };
+    let Operand::Reg(count, Shift::Imm(ShiftKind::Lsl, _)) = *operand else {
+        return false;
+    };
+    *rn != Reg(15) && count != Reg(15) && literal_target(function, addr, *rn).is_some()
+}
+
+/// Where the jump of `is_loop_entry` at `addr` can lead: to any instruction
+/// after it, up to the one that ends the flow.
+pub fn loop_entries(function: &Function, addr: u32) -> Option<Vec<u32>> {
+    is_loop_entry(function, addr).then(|| {
+        let mut entries = Vec::new();
+        for (&at, instr) in function.range(addr + 4..) {
+            entries.push(at);
+            if ends_flow(&instr.op) && instr.cond == Cond::Al {
+                break;
+            }
+        }
+        entries
+    })
 }
 
 /// For `reg` tripled at `end`: where it got its first value, and that value.
@@ -336,6 +370,22 @@ mod tests {
         let mut bypassed = unsigned;
         bypassed[4] = 0xEAFF_FFFC; // case 0: b 0x1008
         assert_eq!(table(&bypassed, 0x1008), None);
+    }
+
+    /// A jump back from the end of an unrolled loop can reach each of its
+    /// instructions and nothing else, and needs a constant as the end.
+    #[test]
+    fn enters_loops_from_the_end() {
+        // ldr r3, [pc, #16]; sub pc, r3, r2, lsl #2; strh r1, [r0], #2 (twice); bx lr
+        let mut words = [0xE59F_3010, 0xE043_F102, 0xE0C0_10B2, 0xE0C0_10B2, 0xE12F_FF1E];
+        let found = discover(&code(&words), BASE, BASE).unwrap();
+        assert_eq!(loop_entries(&found, 0x1004), Some(vec![0x1008, 0x100C, 0x1010]));
+        let c = emit("f", BASE, &found, |_| None).unwrap();
+        assert!(c.contains("switch (cpu->r[3] - (cpu->r[2] << 2)) { case 0x1008u: goto L_00001008; "), "{c}");
+        assert!(c.contains("case 0x1010u: goto L_00001010; default: bad_jump(0x1004u); }"), "{c}");
+        words[0] = 0xE1A0_3004; // mov r3, r4
+        let found = trace(&code(&words), BASE, BASE).function;
+        assert_eq!(loop_entries(&found, 0x1004), None);
     }
 
     /// `bx` through a constant is a known jump, unless the register changes.

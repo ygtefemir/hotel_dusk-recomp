@@ -1,0 +1,149 @@
+//! The window: both screens next to each other, and the mouse as the pen.
+//!
+//! The console is held like a book, turned by 90 degrees: the upper screen is
+//! the left page and the touch screen the right one.
+
+use hd_runtime::video::{HEIGHT, Output, Pen, WIDTH};
+use minifb::{MouseButton, MouseMode, Scale, Window, WindowOptions};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Size of a page, which is a screen on its side.
+const PAGE_WIDTH : usize = HEIGHT;
+const BOOK_WIDTH : usize = 2 * PAGE_WIDTH;
+const BOOK_HEIGHT : usize = WIDTH;
+
+/// GBATEK, "DS Video Stuff": 59.8261 pictures per second.
+const FRAME_TIME : Duration = Duration::from_nanos(16_715_113);
+
+/// The pixel of the console at a place in the book: which screen, x and y.
+fn console_pixel(x : usize, y : usize) -> (usize, usize, usize) {
+    (x / PAGE_WIDTH, WIDTH - 1 - y, x % PAGE_WIDTH)
+}
+
+/// Both screens as the two pages of a book.
+fn book(screens : &[Vec<u32>; 2]) -> Vec<u32> {
+    let pixels = (0..BOOK_HEIGHT).flat_map(|y| (0..BOOK_WIDTH).map(move |x| console_pixel(x, y)));
+    pixels.map(|(screen, x, y)| screens[screen][y * WIDTH + x]).collect()
+}
+
+/// What the pen does if the mouse button is pressed at this place.
+fn pen(x : f32, y : f32) -> Pen {
+    let inside = (0.0..BOOK_WIDTH as f32).contains(&x) && (0.0..BOOK_HEIGHT as f32).contains(&y);
+    let (screen, x, y) = inside.then(|| console_pixel(x as usize, y as usize))?;
+    (screen == 1).then_some((x as u8, y as u8))
+}
+
+/// Shared by the window and the game, which run in threads of their own.
+struct Shared {
+    picture : Vec<u32>,
+    pen : Pen,
+}
+
+/// Opens the window and runs `game` with the output for its pictures. Ends
+/// the program when the window is closed.
+pub fn run(game : impl FnOnce(Output) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    let shared = Arc::new(Mutex::new(Shared { picture : vec![0; BOOK_WIDTH * BOOK_HEIGHT], pen : None }));
+    let output = output(shared.clone());
+    let options = WindowOptions { scale : Scale::X2, ..WindowOptions::default() };
+    let mut window =
+        Window::new("Hotel Dusk", BOOK_WIDTH, BOOK_HEIGHT, options).map_err(|e| format!("pencere açılamadı: {e}"))?;
+    window.set_target_fps(120); // so that the mouse is read often enough
+    let game = std::thread::spawn(move || game(output));
+
+    while window.is_open() && !game.is_finished() {
+        let touched = window.get_mouse_pos(MouseMode::Discard).filter(|_| window.get_mouse_down(MouseButton::Left));
+        let picture = {
+            let mut shared = shared.lock().unwrap();
+            shared.pen = touched.and_then(|(x, y)| pen(x, y));
+            shared.picture.clone()
+        };
+        window.update_with_buffer(&picture, BOOK_WIDTH, BOOK_HEIGHT).map_err(|e| e.to_string())?;
+    }
+    if game.is_finished() {
+        return game.join().unwrap_or_else(|_| Err("oyun durdu".into()));
+    }
+    std::process::exit(0) // the game never ends by itself
+}
+
+/// Hands pictures to the window, and holds the game back to the speed of the
+/// console.
+fn output(shared : Arc<Mutex<Shared>>) -> Output {
+    let mut next = Instant::now();
+    Box::new(move |screens| {
+        let picture = book(screens);
+        next += FRAME_TIME;
+        let now = Instant::now();
+        match next.checked_duration_since(now) {
+            Some(wait) => std::thread::sleep(wait),
+            None => next = now, // too slow: do not try to catch up
+        }
+        let mut shared = shared.lock().unwrap();
+        shared.picture = picture;
+        shared.pen
+    })
+}
+
+/// Writes picture number `frame` to a file, for looking at it without a window.
+pub fn save_picture(path : String, frame : u32) -> Output {
+    let mut count = 0;
+    Box::new(move |screens| {
+        count += 1;
+        if count == frame && let Err(error) = std::fs::write(&path, bmp(&book(screens))) {
+            eprintln!("{path} yazılamadı: {error}");
+        }
+        None
+    })
+}
+
+/// The simplest kind of BMP file: 32 bits per pixel, first line at the top.
+fn bmp(picture : &[u32]) -> Vec<u8> {
+    const HEADERS : u32 = 54;
+    let size = picture.len() as u32 * 4;
+    let mut file = b"BM".to_vec();
+    let mut put = |value : u32| file.extend(value.to_le_bytes());
+    // File header, then BITMAPINFOHEADER; a negative height means top to bottom
+    let sizes = [HEADERS + size, 0, HEADERS, 40, BOOK_WIDTH as u32, (BOOK_HEIGHT as u32).wrapping_neg()];
+    sizes.into_iter().chain([32 << 16 | 1, 0, size, 0, 0, 0, 0]).for_each(&mut put);
+    picture.iter().copied().for_each(put);
+    file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pen lands on the pixel that is drawn under the mouse, and only on
+    /// the right page.
+    #[test]
+    fn pen_matches_the_picture() {
+        let screen = |n : u32| (0..(WIDTH * HEIGHT) as u32).map(|at| n << 16 | at).collect::<Vec<_>>();
+        let picture = book(&[screen(0), screen(1)]);
+        for (x, y) in [(192, 0), (383, 255), (250, 100)] {
+            let (pen_x, pen_y) = pen(x as f32 + 0.5, y as f32 + 0.5).unwrap();
+            assert_eq!(picture[y * BOOK_WIDTH + x], (1 << 16) + pen_y as u32 * 256 + pen_x as u32);
+        }
+        // The top left corner of the console is at the bottom left of a page
+        assert_eq!((pen(192.0, 255.0), picture[255 * BOOK_WIDTH]), (Some((0, 0)), 0));
+        assert_eq!([pen(191.9, 10.0), pen(-1.0, 10.0), pen(384.0, 10.0), pen(200.0, 256.0)], [None; 4]);
+    }
+
+    /// The game waits for the speed of the console, and gets the pen back.
+    #[test]
+    fn output_keeps_the_speed() {
+        let shared = Arc::new(Mutex::new(Shared { picture : Vec::new(), pen : Some((3, 4)) }));
+        let mut output = output(shared.clone());
+        let screens = [vec![1; WIDTH * HEIGHT], vec![2; WIDTH * HEIGHT]];
+        let start = Instant::now();
+        assert!((0..6).all(|_| output(&screens) == Some((3, 4))));
+        assert!(start.elapsed() >= 5 * FRAME_TIME);
+        assert_eq!(shared.lock().unwrap().picture[191..193], [1, 2]);
+    }
+
+    /// The size fields of the file are right.
+    #[test]
+    fn bmp_size() {
+        let file = bmp(&vec![0; BOOK_WIDTH * BOOK_HEIGHT]);
+        assert_eq!((file.len(), &file[2..6]), (54 + 384 * 256 * 4, &(file.len() as u32).to_le_bytes()[..]));
+    }
+}

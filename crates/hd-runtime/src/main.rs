@@ -1,5 +1,8 @@
-//! Starts the game from its entry point and reports how far it gets.
+//! Runs the game in a window, or without one for a number of frames.
 
+mod window;
+
+use hd_runtime::video::Output;
 use hd_runtime::{Card, Cpu, Memory, Save, call, report, settings};
 use std::path::Path;
 use std::process::ExitCode;
@@ -13,12 +16,21 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let args : Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let frames = args.get(1).map_or(Ok(600), |text| text.parse());
-    let (Some(path), Ok(frames)) = (args.first(), frames) else {
-        eprintln!("kullanım: hd-runtime <rom.nds> [en fazla kare sayısı]");
+    let frames = args.get(1).map(|text| text.parse::<u32>()).transpose();
+    let (Some(path), Ok(frames)) = (args.first().cloned(), frames) else {
+        eprintln!("kullanım: hd-runtime <rom.nds> [kare sayısı] [son karenin resmi.bmp]");
+        eprintln!("kare sayısı verilirse pencere açılmaz");
         return ExitCode::FAILURE;
     };
-    match start(Path::new(path), frames) {
+    let result = match frames {
+        None => window::run(move |output| start(Path::new(&path), None, Some(output))),
+        // The run stops when the last frame begins to be shown
+        Some(frames) => {
+            let output = args.get(2).map(|picture| window::save_picture(picture.clone(), frames.saturating_sub(1)));
+            start(Path::new(&path), Some(frames), output)
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -28,14 +40,14 @@ fn main() -> ExitCode {
 }
 
 /// The saved games are in a file next to the ROM, with the same name.
-fn start(path : &Path, frames : u32) -> Result<(), String> {
+fn start(path : &Path, frames : Option<u32>, output : Option<Output>) -> Result<(), String> {
     let rom = std::fs::read(path).map_err(|e| format!("{} okunamadı: {e}", path.display()))?;
-    boot(rom, Save::open(path.with_extension("sav"))?, frames)
+    boot(rom, Save::open(path.with_extension("sav"))?, frames, output)
 }
 
 /// Fills memory the way the console does before it starts a game, then runs
 /// the game. GBATEK, "BIOS RAM Usage".
-fn boot(rom : Vec<u8>, save : Save, frames : u32) -> Result<(), String> {
+fn boot(rom : Vec<u8>, save : Save, frames : Option<u32>, output : Option<Output>) -> Result<(), String> {
     let header = hd_rom::init(&rom).ok_or("dosya header için çok kısa")?;
     // Possibly compressed; the game unpacks itself
     let arm9 = hd_rom::arm9(&rom, &header).ok_or("ARM9 ROM'un dışına taşıyor")?;
@@ -52,7 +64,8 @@ fn boot(rom : Vec<u8>, save : Save, frames : u32) -> Result<(), String> {
         mem.write32(addr, mem.io.card.chip_id());
     }
     mem.io.verbose = true;
-    mem.io.frame_limit = Some(frames);
+    mem.io.frame_limit = frames;
+    mem.video.output = output;
 
     let mut cpu = Cpu::default();
     report::install();

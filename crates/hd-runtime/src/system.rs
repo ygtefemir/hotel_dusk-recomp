@@ -1,7 +1,7 @@
 //! Time, the system control coprocessor and BIOS functions.
 
 use crate::dispatch::call_raw;
-use crate::{Cpu, Memory, arm7, threads};
+use crate::{Cpu, Memory, arm7, threads, video};
 
 /// Instructions the ARM9 runs per line of the screen. A line has 2130 cycles
 /// of the 33 MHz clock (GBATEK, "DS Video Stuff"); the ARM9 runs at twice that
@@ -24,7 +24,8 @@ pub unsafe extern "C" fn tick(cpu : *mut Cpu, mem : *mut Memory) {
 }
 
 fn next_line(mem : &mut Memory) {
-    mem.io.next_line();
+    let line = mem.io.next_line();
+    video::line_started(mem, line);
     arm7::run(mem);
 }
 

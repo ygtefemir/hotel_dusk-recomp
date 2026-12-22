@@ -5,6 +5,7 @@
 
 # Saved games
 *.sav
+*.bmp
 
 # Files extracted from the ROM and recompiled code
 /extracted/

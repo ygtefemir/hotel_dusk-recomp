@@ -13,6 +13,7 @@ pub struct Position {
 // Values of the start field in the control register
 const IMMEDIATELY : u32 = 0;
 const CARD : u32 = 5;
+const GEOMETRY : u32 = 7;
 
 fn start_mode(control : u32) -> u32 {
     control >> 27 & 7
@@ -25,7 +26,9 @@ pub fn start(mem : &mut Memory, channel : u32) {
     match start_mode(control) {
         // The CPU waits meanwhile on the DS too, so the game cannot tell the
         // difference except by the time it takes
-        IMMEDIATELY => {
+        //
+        // The 3D engine always has room for more commands
+        IMMEDIATELY | GEOMETRY => {
             transfer(mem, channel);
             mem.io.dma_done(channel, true);
         }

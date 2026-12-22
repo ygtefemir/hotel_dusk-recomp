@@ -1,0 +1,847 @@
+//! The two 2D engines, drawn line by line. Source: GBATEK, "DS Video" and the
+//! "LCD" chapters of the GBA for what both have in common.
+
+use crate::Memory;
+use crate::io::{DISPCAPCNT, Io, POWCNT1};
+use crate::raster::{self, Pixel};
+use crate::vram::{Area, Vram};
+
+pub const WIDTH : usize = 256;
+pub const HEIGHT : usize = 192;
+
+/// Where the player touches the lower screen, in pixels.
+pub type Pen = Option<(u8, u8)>;
+
+/// Gets every finished picture, upper and lower screen with one 0x00RRGGBB
+/// value per pixel, and returns what the pen does.
+pub type Output = Box<dyn FnMut(&[Vec<u32>; 2]) -> Pen + Send>;
+
+/// Nothing is drawn as long as there is no output.
+pub struct Video {
+    screens : [Vec<u32>; 2],
+    pub output : Option<Output>,
+    pub pen : Pen,
+    /// The picture of the 3D engine; empty before the first one.
+    scene : Vec<Pixel>,
+    /// DISPCAPCNT while the picture is being captured.
+    capture : Option<u32>,
+}
+
+impl Default for Video {
+    fn default() -> Video {
+        Video {
+            screens : [vec![0; WIDTH * HEIGHT], vec![0; WIDTH * HEIGHT]],
+            output : None,
+            pen : None,
+            scene : Vec::new(),
+            capture : None,
+        }
+    }
+}
+
+const BASE : u32 = 0x0400_0000;
+/// Distance between the registers of the two engines.
+const ENGINE_B : u32 = 0x1000;
+// Registers of an engine, by offset
+const DISPCNT : u32 = 0x00;
+const BG_CONTROL : u32 = 0x08; // 2 bytes for each background
+const BG_SCROLL : u32 = 0x10; // 4 bytes
+const BG_MATRIX : u32 = 0x00; // 16 bytes, so the first is that of background 2
+const WIN_H : u32 = 0x40; // 2 bytes for each window
+const WIN_V : u32 = 0x44;
+const WININ : u32 = 0x48;
+const WINOUT : u32 = 0x4A;
+const MOSAIC : u32 = 0x4C;
+const BLDCNT : u32 = 0x50;
+const BLDALPHA : u32 = 0x52;
+const BLDY : u32 = 0x54;
+const MASTER_BRIGHT : u32 = 0x6C;
+
+/// The 3D engine begins to draw here, a bit before the next picture. GBATEK,
+/// "DS 3D Status".
+const SCENE_START : usize = 214;
+
+/// A new line begins. Shows the picture after the last one.
+pub fn line_started(mem : &mut Memory, line : usize) {
+    if line == 0 {
+        let control = (mem.io.get(DISPCAPCNT + 2) as u32) << 16 | mem.io.get(DISPCAPCNT) as u32;
+        mem.video.capture = Some(control).filter(|control| control >> 31 == 1);
+    } else if line == HEIGHT && mem.video.capture.take().is_some() {
+        mem.io.capture_done();
+    }
+    let Some(mut output) = mem.video.output.take() else { return };
+    if line < HEIGHT {
+        if line == 0 {
+            mem.io.reload_references();
+        }
+        let a_is_upper = mem.io.get(POWCNT1) >> 15 == 1;
+        for engine in 0..2 {
+            let view = view(mem, engine, line);
+            let picture = view.compose();
+            let colors = view.show(&picture);
+            if engine == 0 && let Some(control) = mem.video.capture {
+                capture_line(mem, control, line, &picture);
+            }
+            let screen = if (engine == 0) == a_is_upper { 0 } else { 1 };
+            mem.video.screens[screen][line * WIDTH..][..WIDTH].copy_from_slice(&colors);
+        }
+        mem.io.advance_references();
+    } else if line == HEIGHT {
+        mem.video.pen = output(&mem.video.screens);
+    } else if line == SCENE_START {
+        raster::check(mem.io.get(raster::DISP3DCNT), &mut mem.io.geometry);
+        mem.video.scene = raster::draw(&mem.io, &mem.vram, &mem.io.geometry.ready);
+    }
+    mem.video.output = Some(output);
+}
+
+/// Stores a line of the picture in a bank of video memory. GBATEK, "DS Video
+/// Capture and Main Memory Display Mode".
+fn capture_line(mem : &mut Memory, control : u32, line : usize, picture : &[Rgb; WIDTH]) {
+    let bits = |shift : u32, mask : u32| (control >> shift & mask) as usize;
+    let (width, height) = [(128, 128), (256, 64), (256, 128), (256, 192)][bits(20, 3)];
+    if line >= height {
+        return;
+    }
+    let place = |bank : usize, offset : usize, x : usize| bank * 0x2_0000 + ((offset * 0x8000 + (line * width + x) * 2) & 0x1_FFFF);
+    let bank_shown = mem.io.get(BASE + DISPCNT + 2) as usize >> 2 & 3;
+    let factors = (control & 0x1F, control >> 8 & 0x1F);
+    if bits(29, 3) != 0 && bits(25, 1) == 1 {
+        mem.io.geometry.note("ana bellekten resim yakalama");
+    }
+    for (x, shown) in picture.iter().enumerate().take(width) {
+        // 5 bits for each color, and whether the pixel is visible
+        let first = || match (bits(24, 1), mem.video.scene.get(line * WIDTH + x)) {
+            (0, _) => (shown.map(|c| c >> 1), true),
+            (_, Some(pixel)) => (pixel.color.map(|c| c >> 1), pixel.alpha > 0),
+            _ => ([0; 3], false),
+        };
+        let second = || {
+            let color = mem.vram.read16(Area::Plain, place(bank_shown, bits(26, 3), x)) as u32;
+            ([0, 5, 10].map(|shift| color >> shift & 0x1F), color >> 15 == 1)
+        };
+        let (color, visible) = match bits(29, 3) {
+            0 => first(),
+            1 => second(),
+            _ => {
+                let ((a, a_visible), (b, b_visible)) = (first(), second());
+                let (part_a, part_b) = (factors.0.min(16) * a_visible as u32, factors.1.min(16) * b_visible as u32);
+                (std::array::from_fn(|n| ((a[n] * part_a + b[n] * part_b) / 16).min(31)), part_a > 0 || part_b > 0)
+            }
+        };
+        let value = color[0] | color[1] << 5 | color[2] << 10 | (visible as u32) << 15;
+        mem.vram.write(Area::Plain, place(bits(16, 3), bits(18, 3), x), (value as u16).to_le_bytes());
+    }
+}
+
+/// Colors have 5 bits for red, green and blue, from the lowest bit on. In a
+/// layer this bit means that there is something to see.
+const OPAQUE : u16 = 0x8000;
+type Layer = [u16; WIDTH];
+
+/// The upper-most object at a pixel.
+#[derive(Clone, Copy)]
+struct Object {
+    color : u16,
+    priority : u8,
+    /// Blended with what is below, whatever BLDCNT says.
+    translucent : bool,
+    /// Own blending factor, 1-16; 0 to use the common one.
+    alpha : u8,
+}
+
+/// Bits of layers in BLDCNT and the window registers. 0-3 are backgrounds.
+const OBJECTS : usize = 4;
+const BACKDROP : usize = 5;
+const EFFECTS : usize = 5;
+
+struct Engine<'a> {
+    io : &'a Io,
+    vram : &'a Vram,
+    /// Colors of backgrounds, then of objects, 512 bytes each.
+    palette : &'a [u8],
+    oam : &'a [u8],
+    /// The picture of the 3D engine.
+    scene : &'a [Pixel],
+    b : bool,
+    line : usize,
+    control : u32,
+}
+
+fn view(mem : &Memory, engine : usize, line : usize) -> Engine<'_> {
+    let mut view = Engine {
+        io : &mem.io,
+        vram : &mem.vram,
+        palette : &mem.palette[engine * 0x400..][..0x400],
+        oam : &mem.oam[engine * 0x400..][..0x400],
+        scene : &mem.video.scene,
+        b : engine == 1,
+        line,
+        control : 0,
+    };
+    view.control = view.register32(DISPCNT);
+    view
+}
+
+/// Red, green and blue with 6 bits, the depth of the screens.
+pub type Rgb = [u32; 3];
+
+/// GBATEK gives this formula for the 3D engine (COLOR command in "DS 3D
+/// Polygon Attributes"); we use it for 2D as well, so that white is the brightest
+/// value of the screen.
+pub fn rgb(color : u16) -> Rgb {
+    [0, 5, 10].map(|shift| {
+        let c = color as u32 >> shift & 0x1F;
+        c * 2 + c.div_ceil(32)
+    })
+}
+
+/// The registers BLDCNT, BLDALPHA and BLDY.
+struct Effects {
+    control : u16,
+    factors : u32,
+    brightness : u32,
+}
+
+impl Effects {
+    /// `below` is None if nothing there can be blended with. A translucent
+    /// pixel is always blended, with its own factors if it has some (in 32nds).
+    fn apply(&self, color : Rgb, below : Option<Rgb>, upper : usize, translucent : bool, own : Option<(u32, u32)>) -> Rgb {
+        let selected = self.control >> upper & 1 == 1;
+        let kind = self.control >> 6 & 3;
+        if let Some(below) = below && (translucent || selected && kind == 1) {
+            let common = ((self.factors & 0x1F).min(16) * 2, (self.factors >> 8 & 0x1F).min(16) * 2);
+            let (first, second) = own.unwrap_or(common);
+            return std::array::from_fn(|n| ((color[n] * first + below[n] * second) / 32).min(63));
+        }
+        match kind {
+            2 if selected => color.map(|c| c + (63 - c) * self.brightness / 16),
+            3 if selected => color.map(|c| c - c * self.brightness / 16),
+            _ => color,
+        }
+    }
+}
+
+impl Engine<'_> {
+    fn register(&self, offset : u32) -> u16 {
+        self.io.get(BASE + offset + if self.b { ENGINE_B } else { 0 })
+    }
+
+    fn register32(&self, offset : u32) -> u32 {
+        (self.register(offset + 2) as u32) << 16 | self.register(offset) as u32
+    }
+
+    fn standard_color(&self, index : usize) -> u16 {
+        u16::from_le_bytes([self.palette[index * 2], self.palette[index * 2 + 1]]) | OPAQUE
+    }
+
+    fn area(&self, a : Area, b : Area) -> Area {
+        if self.b { b } else { a }
+    }
+
+    /// Mosaic size in pixels: horizontal, vertical.
+    fn mosaic(&self, on : bool, shift : u32) -> (usize, usize) {
+        let value = if on { self.register(MOSAIC) as usize >> shift } else { 0 };
+        ((value & 0xF) + 1, (value >> 4 & 0xF) + 1)
+    }
+
+    /// What the screen shows of the line that `compose` made: something else,
+    /// depending on the display mode, and brighter or darker.
+    fn show(&self, picture : &[Rgb; WIDTH]) -> [u32; WIDTH] {
+        let colors = match self.control >> 16 & 3 {
+            _ if self.control >> 7 & 1 == 1 => [[63; 3]; WIDTH],
+            0 => [[63; 3]; WIDTH],
+            2 if !self.b => self.bank_picture(),
+            // TODO: a picture sent from main memory by DMA
+            3 if !self.b => [[0; 3]; WIDTH],
+            _ => *picture,
+        };
+        let bright = self.register(MASTER_BRIGHT);
+        let factor = (bright & 0x1F).min(16) as u32;
+        colors.map(|color| {
+            let [red, green, blue] = color.map(|c| {
+                let c = match bright >> 14 {
+                    1 => c + (63 - c) * factor / 16,
+                    2 => c - c * factor / 16,
+                    _ => c,
+                };
+                c << 2 | c >> 4
+            });
+            red << 16 | green << 8 | blue
+        })
+    }
+
+    /// Whether background 0 is the picture of the 3D engine.
+    fn has_scene(&self) -> bool {
+        self.control >> 3 & 1 == 1 && !self.b
+    }
+
+    /// The pixel of the 3D engine at `x`. It can only be scrolled sideways,
+    /// with 256 empty columns behind it. GBATEK, "DS 3D Final 2D Output".
+    fn scene_pixel(&self, x : usize) -> Pixel {
+        let x = (x + self.register(BG_SCROLL) as usize) & 0x1FF;
+        let pixel = self.scene.get(self.line * WIDTH + x).filter(|_| x < WIDTH);
+        pixel.copied().unwrap_or_default()
+    }
+
+    /// Display mode 2: a bank as it is, selected in DISPCNT.
+    fn bank_picture(&self) -> [Rgb; WIDTH] {
+        let start = (self.control >> 18 & 3) as usize * 0x2_0000 + self.line * WIDTH * 2;
+        std::array::from_fn(|x| rgb(self.vram.read16(Area::Plain, start + x * 2)))
+    }
+
+    /// Display mode 1: puts the layers on top of each other.
+    fn compose(&self) -> [Rgb; WIDTH] {
+        let mut layers : Vec<(usize, u16, Layer)> = (0..4)
+            .filter(|bg| self.control >> (8 + bg) & 1 == 1)
+            .filter_map(|bg| Some((bg, self.register(BG_CONTROL + 2 * bg as u32) & 3, self.background(bg)?)))
+            .collect();
+        layers.sort_by_key(|(bg, priority, _)| (*priority, *bg));
+        let (objects, object_window) = self.objects();
+        let windows = self.windows(&object_window);
+        let effects = Effects {
+            control : self.register(BLDCNT),
+            factors : self.register(BLDALPHA) as u32,
+            brightness : (self.register(BLDY) as u32 & 0x1F).min(16),
+        };
+        let backdrop = self.standard_color(0);
+        let scene : Option<[Pixel; WIDTH]> = self.has_scene().then(|| std::array::from_fn(|x| self.scene_pixel(x)));
+
+        std::array::from_fn(|x| {
+            let visible = |layer : usize| windows[x] >> layer & 1 == 1;
+            // The two upper-most layers at this pixel
+            let mut found = [(BACKDROP, backdrop); 2];
+            let mut count = 0;
+            let object = objects[x].filter(|_| visible(OBJECTS));
+            // An object lies on top of the backgrounds with its priority
+            let mut waiting = object;
+            for (bg, priority, layer) in &layers {
+                if let Some(object) = waiting.take_if(|object| object.priority as u16 <= *priority) {
+                    found[count] = (OBJECTS, object.color);
+                    count += 1;
+                }
+                if count < 2 && layer[x] & OPAQUE != 0 && visible(*bg) {
+                    found[count] = (*bg, layer[x]);
+                    count += 1;
+                }
+                if count == 2 {
+                    break;
+                }
+            }
+            if let Some(object) = waiting.filter(|_| count < 2) {
+                found[count] = (OBJECTS, object.color);
+                count += 1;
+            }
+            let [(upper, color), (lower, below)] = found;
+            // The backdrop itself has nothing below it
+            let blends = count > 0 && effects.control >> (8 + lower) & 1 == 1;
+            let scene = scene.as_ref().map(|scene| scene[x]);
+            // The 3D engine has more colors than fit into a layer
+            let exact = |layer : usize, color : u16| match scene {
+                Some(pixel) if layer == 0 => pixel.color,
+                _ => rgb(color),
+            };
+            let own_alpha = match (upper, scene, object) {
+                (0, Some(pixel), _) if pixel.alpha < 31 => Some((pixel.alpha + 1, 31 - pixel.alpha)),
+                (OBJECTS, _, Some(object)) if object.translucent && object.alpha > 0 => {
+                    Some((object.alpha as u32 * 2, 32 - object.alpha as u32 * 2))
+                }
+                _ => None,
+            };
+            let translucent = own_alpha.is_some() || upper == OBJECTS && object.is_some_and(|object| object.translucent);
+            let (color, below) = (exact(upper, color), exact(lower, below));
+            if !visible(EFFECTS) {
+                return color;
+            }
+            effects.apply(color, Some(below).filter(|_| blends), upper, translucent, own_alpha)
+        })
+    }
+
+    /// What may be seen at each pixel: a bit for each layer and for effects.
+    fn windows(&self, object_window : &[bool; WIDTH]) -> [u8; WIDTH] {
+        let on = self.control >> 13 & 7;
+        if on == 0 {
+            return [0x3F; WIDTH];
+        }
+        let (inside, outside) = (self.register(WININ), self.register(WINOUT));
+        let mut result = [outside as u8; WIDTH];
+        if on >> 2 == 1 {
+            for (result, _) in result.iter_mut().zip(object_window).filter(|(_, object)| **object) {
+                *result = (outside >> 8) as u8;
+            }
+        }
+        // Window 0 is more important, so it comes last
+        for window in [1, 0].into_iter().filter(|window| on >> window & 1 == 1) {
+            let range = |offset, size : usize| {
+                let value = self.register(offset + 2 * window as u32) as usize;
+                let (start, end) = (value >> 8, value & 0xFF);
+                start..if end < start || (end == 0 && start > 0) { size } else { end }
+            };
+            if range(WIN_V, HEIGHT).contains(&self.line) {
+                let range = range(WIN_H, WIDTH);
+                result[range].fill((inside >> (8 * window)) as u8);
+            }
+        }
+        result
+    }
+
+    /// None if the background mode has no such layer.
+    fn background(&self, bg : usize) -> Option<Layer> {
+        let mode = self.control & 7;
+        Some(match (bg, mode) {
+            // Only where it is; `compose` gets the colors itself
+            (0, _) if self.has_scene() => std::array::from_fn(|x| if self.scene_pixel(x).alpha > 0 { OPAQUE } else { 0 }),
+            (0 | 1, 0..=5) => self.text(bg),
+            (2, 0 | 1 | 3) | (3, 0) => self.text(bg),
+            (2, 2 | 4) | (3, 1 | 2) => self.affine(bg),
+            (2, 5) | (3, 3..=5) => self.extended(bg),
+            (2, 6) if !self.b => {
+                let tall = self.register(BG_CONTROL + 4) >> 14 & 1 == 0;
+                let size = if tall { (512, 1024) } else { (1024, 512) };
+                self.transformed(bg, size, |x, y| self.indexed(self.background_byte(y * size.0 + x)))
+            }
+            _ => return None,
+        })
+    }
+
+    fn background_byte(&self, at : usize) -> u8 {
+        let area = self.area(Area::BackgroundA, Area::BackgroundB);
+        self.vram.read::<1>(area, at & self.background_mask())[0]
+    }
+
+    fn background_half(&self, at : usize) -> u16 {
+        self.vram.read16(self.area(Area::BackgroundA, Area::BackgroundB), at & self.background_mask())
+    }
+
+    fn background_mask(&self) -> usize {
+        if self.b { 0x1_FFFF } else { 0x7_FFFF }
+    }
+
+    /// Start of the tiles and of the map.
+    fn tile_bases(&self, bg_control : u16) -> (usize, usize) {
+        let (mut tiles, mut map) = ((bg_control >> 2 & 0xF) as usize * 0x4000, (bg_control >> 8 & 0x1F) as usize * 0x800);
+        if !self.b {
+            tiles += (self.control >> 24 & 7) as usize * 0x1_0000;
+            map += (self.control >> 27 & 7) as usize * 0x1_0000;
+        }
+        (tiles, map)
+    }
+
+    /// Color 0 of a palette is transparent.
+    fn indexed(&self, index : u8) -> u16 {
+        if index == 0 { 0 } else { self.standard_color(index as usize) }
+    }
+
+    /// A pixel of a tile with 256 colors, for a map entry of 16 bits. `slot` is
+    /// the part of the extended palettes to use when they are switched on.
+    fn large_tile(&self, tiles : usize, entry : u16, slot : usize, x : usize, y : usize) -> u16 {
+        let (x, y) = flip(entry, x, y);
+        let index = self.background_byte(tiles + (entry & 0x3FF) as usize * 64 + y * 8 + x);
+        if index == 0 || self.control >> 30 & 1 == 0 {
+            return self.indexed(index);
+        }
+        let area = self.area(Area::BackgroundPaletteA, Area::BackgroundPaletteB);
+        let at = slot * 0x2000 + (entry >> 12) as usize * 512 + index as usize * 2;
+        self.vram.read16(area, at) | OPAQUE
+    }
+
+    fn text(&self, bg : usize) -> Layer {
+        let control = self.register(BG_CONTROL + 2 * bg as u32);
+        let scroll = BG_SCROLL + 4 * bg as u32;
+        let (scroll_x, scroll_y) = (self.register(scroll) as usize, self.register(scroll + 2) as usize);
+        let (tiles, map) = self.tile_bases(control);
+        let (wide, tall) = (control as usize >> 14 & 1, control as usize >> 15);
+        let slot = if bg < 2 { bg + 2 * (control as usize >> 13 & 1) } else { bg };
+        let (step_x, step_y) = self.mosaic(control >> 6 & 1 == 1, 0);
+
+        let y = (self.line - self.line % step_y + scroll_y) & (tall * 256 + 255);
+        std::array::from_fn(|x| {
+            let x = (snap(x, step_x) + scroll_x) & (wide * 256 + 255);
+            // Up to four maps of 32x32 tiles
+            let part = x / 256 + y / 256 * (1 + wide);
+            let entry = self.background_half(map + part * 0x800 + (y / 8 % 32 * 32 + x / 8 % 32) * 2);
+            if control >> 7 & 1 == 1 {
+                return self.large_tile(tiles, entry, slot, x % 8, y % 8);
+            }
+            let (x, y) = flip(entry, x % 8, y % 8);
+            let pair = self.background_byte(tiles + (entry & 0x3FF) as usize * 32 + y * 4 + x / 2);
+            match pair >> (x % 2 * 4) & 0xF {
+                0 => 0,
+                index => self.standard_color((entry >> 12) as usize * 16 + index as usize),
+            }
+        })
+    }
+
+    /// Calls `pixel` with a position in a picture of this size for every pixel
+    /// of the line, following the matrix of the background.
+    fn transformed(&self, bg : usize, (width, height) : (usize, usize), pixel : impl Fn(usize, usize) -> u16) -> Layer {
+        let control = self.register(BG_CONTROL + 2 * bg as u32);
+        let wrap = control >> 13 & 1 == 1;
+        let (step_x, step_y) = self.mosaic(control >> 6 & 1 == 1, 0);
+        let [dx, down_x, dy, down_y] =
+            [0, 2, 4, 6].map(|n| self.register(BG_MATRIX + 16 * bg as u32 + n) as i16 as i32);
+        let back = (self.line % step_y) as i32;
+        let [start_x, start_y] = self.io.references[self.b as usize][bg - 2];
+        let (start_x, start_y) = (start_x - back * down_x, start_y - back * down_y);
+        std::array::from_fn(|x| {
+            let x = (snap(x, step_x)) as i32;
+            let (x, y) = ((start_x + x * dx) >> 8, (start_y + x * dy) >> 8);
+            let inside = (0..width as i32).contains(&x) && (0..height as i32).contains(&y);
+            if inside || wrap { pixel(x as usize & (width - 1), y as usize & (height - 1)) } else { 0 }
+        })
+    }
+
+    fn affine(&self, bg : usize) -> Layer {
+        let control = self.register(BG_CONTROL + 2 * bg as u32);
+        let (tiles, map) = self.tile_bases(control);
+        let size = 128 << (control >> 14);
+        self.transformed(bg, (size, size), |x, y| {
+            let tile = self.background_byte(map + y / 8 * (size / 8) + x / 8) as usize;
+            self.indexed(self.background_byte(tiles + tile * 64 + y % 8 * 8 + x % 8))
+        })
+    }
+
+    fn extended(&self, bg : usize) -> Layer {
+        let control = self.register(BG_CONTROL + 2 * bg as u32);
+        if control >> 7 & 1 == 0 {
+            let (tiles, map) = self.tile_bases(control);
+            let size = 128 << (control >> 14);
+            return self.transformed(bg, (size, size), |x, y| {
+                let entry = self.background_half(map + (y / 8 * (size / 8) + x / 8) * 2);
+                self.large_tile(tiles, entry, bg, x % 8, y % 8)
+            });
+        }
+        let start = (control >> 8 & 0x1F) as usize * 0x4000;
+        let size = [(128, 128), (256, 256), (512, 256), (512, 512)][control as usize >> 14];
+        if control >> 2 & 1 == 0 {
+            self.transformed(bg, size, |x, y| self.indexed(self.background_byte(start + y * size.0 + x)))
+        } else {
+            // The top bit already tells whether there is something to see
+            self.transformed(bg, size, |x, y| self.background_half(start + (y * size.0 + x) * 2))
+        }
+    }
+
+    /// The upper-most object at each pixel, and where the object window is.
+    fn objects(&self) -> ([Option<Object>; WIDTH], [bool; WIDTH]) {
+        let mut result = [None; WIDTH];
+        let mut window = [false; WIDTH];
+        if self.control >> 12 & 1 == 1 {
+            for n in 0..128 {
+                self.object(n, &mut result, &mut window);
+            }
+        }
+        (result, window)
+    }
+
+    fn oam_half(&self, at : usize) -> u16 {
+        u16::from_le_bytes([self.oam[at], self.oam[at + 1]])
+    }
+
+    fn object(&self, n : usize, result : &mut [Option<Object>; WIDTH], window : &mut [bool; WIDTH]) {
+        let [first, second, third] = [0, 2, 4].map(|at| self.oam_half(n * 8 + at));
+        let (affine, double) = (first >> 8 & 1 == 1, first >> 9 & 1 == 1);
+        let shape = first as usize >> 14;
+        if !affine && double || shape == 3 {
+            return; // not displayed
+        }
+        let (width, height) : (usize, usize) = [
+            [(8, 8), (16, 16), (32, 32), (64, 64)],
+            [(16, 8), (32, 8), (32, 16), (64, 32)],
+            [(8, 16), (8, 32), (16, 32), (32, 64)],
+        ][shape][second as usize >> 14];
+        let (area_width, area_height) = if affine && double { (width * 2, height * 2) } else { (width, height) };
+        let row = self.line.wrapping_sub(first as usize & 0xFF) & 0xFF;
+        if row >= area_height {
+            return;
+        }
+        let left = (second as i32 & 0x1FF ^ 0x100) - 0x100;
+
+        let matrix = if affine {
+            let group = (second as usize >> 9 & 0x1F) * 32;
+            [0, 1, 2, 3].map(|n| self.oam_half(group + 6 + 8 * n) as i16 as i32)
+        } else {
+            let direction = |flipped| if flipped { -256 } else { 256 };
+            [direction(second >> 12 & 1 == 1), 0, 0, direction(second >> 13 & 1 == 1)]
+        };
+        let (mosaic_x, mosaic_y) = self.mosaic(first >> 12 & 1 == 1, 8);
+        let row = row.saturating_sub(self.line % mosaic_y);
+        let kind = first >> 10 & 3;
+        let priority = (third >> 10 & 3) as u8;
+        let alpha = if kind == 3 { (third >> 12) as u8 } else { 0 };
+        if kind == 3 && alpha == 0 {
+            return;
+        }
+
+        for column in 0..area_width {
+            let x = left + column as i32;
+            if !(0..WIDTH as i32).contains(&x) {
+                continue;
+            }
+            let column = column.saturating_sub(x as usize - snap(x as usize, mosaic_x));
+            // Twice the distance from the center, which lies between pixels
+            let (across, down) = ((2 * column + 1) as i32 - area_width as i32, (2 * row + 1) as i32 - area_height as i32);
+            let source = |a : i32, b : i32, size : usize| {
+                let at = if affine {
+                    // The hardware takes the center to be a whole pixel
+                    ((a * (across - 1) / 2 + b * (down - 1) / 2) >> 8) + size as i32 / 2
+                } else {
+                    ((a * across + b * down) / 256 + size as i32 - 1) / 2
+                };
+                Some(at as usize).filter(|_| (0..size as i32).contains(&at))
+            };
+            let [a, b, c, d] = matrix;
+            let (Some(from_x), Some(from_y)) = (source(a, b, width), source(c, d, height)) else {
+                continue;
+            };
+            let color = self.object_pixel(first, third, width, from_x, from_y);
+            if color & OPAQUE == 0 {
+                continue;
+            }
+            let x = x as usize;
+            if kind == 2 {
+                window[x] = true;
+            } else if result[x].is_none_or(|other : Object| priority < other.priority) {
+                let alpha = if kind == 3 { alpha + 1 } else { 0 };
+                result[x] = Some(Object { color, priority, translucent : kind != 0, alpha });
+            }
+        }
+    }
+
+    /// The color at a position inside of an object.
+    fn object_pixel(&self, first : u16, third : u16, width : usize, x : usize, y : usize) -> u16 {
+        let area = self.area(Area::ObjectA, Area::ObjectB);
+        let mask = if self.b { 0x1_FFFF } else { 0x3_FFFF };
+        let number = third as usize & 0x3FF;
+        let setting = |bit : u32| (self.control >> bit & 1) as usize;
+
+        if first >> 10 & 3 == 3 {
+            let at = if setting(6) == 1 {
+                number * (128 << setting(22)) + (y * width + x) * 2
+            } else {
+                let columns = 0x10 << setting(5);
+                (number & (columns - 1)) * 0x10 + (number & !(columns - 1)) * 0x80 + (y * columns * 8 + x) * 2
+            };
+            return self.vram.read16(area, at & mask);
+        }
+
+        let large = first >> 13 & 1 == 1; // 256 colors
+        let tile_size = if large { 64 } else { 32 };
+        let tile = if setting(4) == 1 {
+            number * (32 << (self.control >> 20 & 3)) + y / 8 * (width / 8) * tile_size
+        } else {
+            (if large { number & !1 } else { number }) * 32 + y / 8 * 0x400
+        } + x / 8 * tile_size;
+        let byte = |at : usize| self.vram.read::<1>(area, (tile + at) & mask)[0];
+        let palette = third as usize >> 12;
+        if !large {
+            return match byte(y % 8 * 4 + x % 8 / 2) >> (x % 2 * 4) & 0xF {
+                0 => 0,
+                index => self.standard_color(256 + palette * 16 + index as usize),
+            };
+        }
+        match byte(y % 8 * 8 + x % 8) as usize {
+            0 => 0,
+            index if setting(31) == 1 => {
+                let area = self.area(Area::ObjectPaletteA, Area::ObjectPaletteB);
+                self.vram.read16(area, palette * 512 + index * 2) | OPAQUE
+            }
+            index => self.standard_color(256 + index),
+        }
+    }
+}
+
+/// Start of the group of `size` pixels that `at` is in. Most of the time there
+/// is no mosaic, and a division for each pixel would take long.
+fn snap(at : usize, size : usize) -> usize {
+    if size == 1 { at } else { at - at % size }
+}
+
+/// Mirrors a position in a tile as its map entry says.
+fn flip(entry : u16, x : usize, y : usize) -> (usize, usize) {
+    (if entry >> 10 & 1 == 1 { 7 - x } else { x }, if entry >> 11 & 1 == 1 { 7 - y } else { y })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn draw_line(mem : &Memory, engine : usize, line : usize) -> [u32; WIDTH] {
+        let view = view(mem, engine, line);
+        view.show(&view.compose())
+    }
+
+    const RED : u16 = 0x1F;
+    const GREEN : u16 = 0x1F << 5;
+    const BLUE : u16 = 0x1F << 10;
+    const OBJECT_COLORS : u32 = 0x0500_0200;
+    const OAM : u32 = 0x0700_0000;
+    const OBJECT_TILES : u32 = 0x0640_0000;
+
+    /// Engine A with these bits in DISPCNT, a blue backdrop, bank A for
+    /// backgrounds and bank B for objects, which are all switched off.
+    fn memory(control : u32) -> Memory {
+        let mut mem = Memory::default();
+        mem.write32(BASE + DISPCNT, 1 << 16 | control);
+        mem.write16(0x0400_0240, 0x8281);
+        mem.write16(0x0500_0000, BLUE);
+        (0..128).for_each(|n| mem.write16(OAM + n * 8, 0x200));
+        mem
+    }
+
+    /// The first pixels of a line of engine A, as letters.
+    fn line(mem : &Memory, line : usize, count : usize) -> String {
+        let letter = |color : &u32| match color {
+            0xFF0000 => 'R',
+            0x00FF00 => 'G',
+            0x0000FF => '.',
+            _ => '?',
+        };
+        draw_line(mem, 0, line)[..count].iter().map(letter).collect()
+    }
+
+    fn write_object(mem : &mut Memory, n : u32, attributes : [u16; 3]) {
+        (0..).zip(attributes).for_each(|(at, value)| mem.write16(OAM + n * 8 + at * 2, value));
+    }
+
+    /// Tiles come from the map with their palette, mirrored and scrolled.
+    #[test]
+    fn text_background() {
+        let mut mem = memory(0x100);
+        mem.write16(BASE + 0x08, 0x0100); // map at 0x800
+        mem.write16(0x0500_0042, RED);
+        mem.write16(0x0500_0044, GREEN);
+        mem.write32(0x0600_0020, 0x0000_0221); // first line of tile 1: 1, 2, 2
+        mem.write16(0x0600_0800, 0x2001); // palette 2
+        mem.write16(0x0600_0802, 0x2C01); // mirrored in both directions
+        assert_eq!((line(&mem, 0, 16), line(&mem, 7, 16)), ("RGG.............".into(), ".............GGR".into()));
+        mem.write16(BASE + 0x10, 0x1FF); // everything moves right by one
+        mem.write16(BASE + 0x12, 7);
+        assert_eq!((line(&mem, 0, 10), line(&mem, 1, 6)), ("..........".into(), "......".into()));
+        assert_eq!(draw_line(&mem, 0, 0)[14..17], [0x00FF00, 0x00FF00, 0xFF0000]);
+        assert_eq!(line(&mem, 249, 6), ".RGG..");
+    }
+
+    /// Lower priority numbers win, then lower background numbers; blending
+    /// takes the two upper-most layers.
+    #[test]
+    fn priority_and_blending() {
+        let mut mem = memory(0x300);
+        mem.write16(0x0500_0002, RED);
+        mem.write16(0x0500_0004, GREEN);
+        mem.write32(0x0600_0020, 0x11); // tile 1 of background 0: two pixels
+        mem.write32(0x0600_4020, 0x220); // tile 1 of background 1
+        (0..2).for_each(|bg| mem.write16(0x0600_0800 + bg * 0x800, 1));
+        mem.write32(BASE + 0x08, 0x0204_0100);
+        assert_eq!(line(&mem, 0, 4), "RRG.");
+        mem.write16(BASE + 0x08, 0x0101);
+        assert_eq!(line(&mem, 0, 4), "RGG.");
+
+        mem.write16(BASE + BLDCNT, 0x0142); // background 1 over background 0
+        mem.write16(BASE + BLDALPHA, 0x0808);
+        let half = 31 << 2 | 31 >> 4;
+        assert_eq!(draw_line(&mem, 0, 0)[..3], [0xFF0000, half << 16 | half << 8, 0x00FF00]);
+        mem.write16(BASE + BLDCNT, 0x00C2); // background 1 gets darker
+        mem.write16(BASE + BLDY, 16);
+        assert_eq!(draw_line(&mem, 0, 0)[..3], [0xFF0000, 0, 0]);
+        mem.write16(BASE + MASTER_BRIGHT, 0x4010);
+        assert_eq!(draw_line(&mem, 0, 0)[..4], [0xFFFFFF; 4]);
+    }
+
+    /// Objects are clipped at the edge, mirrored, turned and enlarged.
+    #[test]
+    fn objects() {
+        let mut mem = memory(0x1010);
+        mem.write16(OBJECT_COLORS + 2, RED);
+        mem.write16(OBJECT_COLORS + 4, GREEN);
+        mem.write32(OBJECT_TILES + 0x20, 0x2000_0011); // R R . . . . . G
+        write_object(&mut mem, 0, [10, 2, 1]);
+        assert_eq!((line(&mem, 10, 11), line(&mem, 11, 11)), ("..RR.....G.".into(), "...........".into()));
+        write_object(&mut mem, 0, [10, 0x1FF, 1]); // x = -1
+        assert_eq!(line(&mem, 10, 8), "R.....G.");
+        write_object(&mut mem, 0, [10, 0x3002, 1]); // mirrored in both directions
+        assert_eq!((line(&mem, 10, 11), line(&mem, 17, 11)), ("...........".into(), "..G.....RR.".into()));
+
+        // The same by matrix, then twice as large in the doubled area
+        let matrix = |mem : &mut Memory, values : [i16; 4]| {
+            (0..).zip(values).for_each(|(n, value)| mem.write16(OAM + 6 + 8 * n, value as u16));
+        };
+        matrix(&mut mem, [256, 0, 0, 256]);
+        write_object(&mut mem, 0, [0x100 | 10, 2, 1]);
+        assert_eq!(line(&mem, 10, 11), "..RR.....G.");
+        matrix(&mut mem, [128, 0, 0, 128]);
+        write_object(&mut mem, 0, [0x300 | 10, 2, 1]);
+        assert_eq!([10, 11, 12].map(|n| line(&mem, n, 19)), ["..RRRR..........GG.", "..RRRR..........GG.", "..................."]);
+        matrix(&mut mem, [0, 256, 256, 0]); // rows and columns swapped
+        write_object(&mut mem, 0, [0x100 | 10, 2, 1]);
+        assert_eq!([10, 11, 12, 17].map(|n| line(&mem, n, 4)), ["..R.", "..R.", "....", "..G."]);
+    }
+
+    /// The object window and window 0 choose which layers are visible.
+    #[test]
+    fn windows() {
+        let mut mem = memory(0xB010); // window 0, object window, objects
+        mem.write16(OBJECT_COLORS + 2, RED);
+        (0..8).for_each(|n| mem.write32(OBJECT_TILES + 0x20 + n * 4, 0x1111_1111));
+        write_object(&mut mem, 0, [0, 0, 1]);
+        write_object(&mut mem, 1, [0x4000, 8, 1]); // 16x8: tile 1, then an empty one
+        write_object(&mut mem, 2, [0x800, 10, 1]); // window
+        mem.write32(BASE + WIN_H, 0x0205);
+        mem.write32(BASE + WIN_V, 0x0004);
+        mem.write32(BASE + WININ, 0x1000_0010); // objects in both, nothing outside
+        assert_eq!((line(&mem, 0, 18), line(&mem, 4, 18)), ("..RRR.....RRRRRR..".into(), "..........RRRRRR..".into()));
+    }
+
+    /// A bitmap of engine B, turned by 90 degrees: the position moves on from
+    /// line to line. Engine A is upper only if the game says so.
+    #[test]
+    fn turned_bitmap_and_output() {
+        let mut mem = Memory::default();
+        mem.write8(0x0400_0242, 0x84); // bank C: backgrounds of engine B
+        mem.write32(BASE + ENGINE_B, 0x1_0405);
+        mem.write16(BASE + ENGINE_B + 0x0C, 0x4084);
+        for (n, value) in [0u16, 256, -256i16 as u16, 0].into_iter().enumerate() {
+            mem.write16(BASE + ENGINE_B + 0x20 + n as u32 * 2, value);
+        }
+        mem.write32(BASE + ENGINE_B + 0x2C, 255 << 8); // starts at the bottom left
+        mem.write16(0x0620_0000 + (3 * 256 + 5) * 2, 0x8000 | RED);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let copy = seen.clone();
+        mem.video.output = Some(Box::new(move |screens| {
+            copy.lock().unwrap().push([0, 1].map(|n| screens[n].iter().position(|color| *color == 0xFF0000)));
+            Some((1, 2))
+        }));
+        for power in [0x8000, 0] {
+            mem.write16(POWCNT1, power);
+            (0..263).for_each(|line| line_started(&mut mem, line));
+        }
+        let place = Some(5 * WIDTH + 252);
+        assert_eq!(*seen.lock().unwrap(), [[None, place], [place, None]]);
+        assert_eq!(mem.video.pen, Some((1, 2)));
+    }
+
+    /// The 3D picture is background 0, mixed by its own alpha, and scrolls
+    /// into nothing. The capture stores the result in a bank and switches
+    /// itself off.
+    #[test]
+    fn scene_and_capture() {
+        let mut mem = memory(0x108);
+        mem.write16(BASE + BLDCNT, 0x2000); // the backdrop can be blended with
+        let pixel = |alpha| Pixel { color : [63, 0, 0], alpha };
+        mem.video.scene = vec![pixel(0); WIDTH * HEIGHT];
+        mem.video.scene[..3].copy_from_slice(&[pixel(31), pixel(15), pixel(0)]);
+        mem.write8(0x0400_0242, 0x80);
+        mem.write32(DISPCAPCNT, 0x8032_0010);
+        mem.video.output = Some(Box::new(|_| None));
+        line_started(&mut mem, 0);
+        let half = 31 << 2 | 31 >> 4;
+        assert_eq!(mem.video.screens[1][..3], [0xFF0000, half << 16 | half, 0x0000FF]);
+        assert_eq!([0, 2, 4].map(|at| mem.read16(0x0684_0000 + at)), [0x801F, 0xBC0F, 0xFC00]);
+        assert_eq!(mem.read32(DISPCAPCNT) >> 31, 1);
+        line_started(&mut mem, HEIGHT);
+        assert_eq!(mem.read32(DISPCAPCNT), 0x0032_0010);
+        mem.write16(BASE + BG_SCROLL, 0x1FF);
+        assert_eq!(line(&mem, 0, 2), ".R");
+    }
+}

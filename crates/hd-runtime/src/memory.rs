@@ -1,8 +1,10 @@
 use crate::arm7::Arm7;
 use crate::dma::{self, Position};
-use crate::io::Io;
+use crate::io::{Io, VRAMCNT, VRAMCNT_END};
 use crate::overlays::Overlays;
 use crate::threads::Threads;
+use crate::video::Video;
+use crate::vram::{Vram, cpu_area};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -12,8 +14,6 @@ const RAM_SIZE : usize = 0x40_0000;
 const WRAM_SIZE : usize = 0x8000;
 const PALETTE_SIZE : usize = 0x800;
 const OAM_SIZE : usize = 0x800;
-/// Up to the end of the "LCDC" area at 0x06800000.
-const VRAM_SIZE : usize = 0x8A_4000;
 
 /// Memory as the ARM9 sees it. Source: GBATEK, "DS Memory Maps".
 ///
@@ -30,11 +30,10 @@ pub struct Memory {
     pub cp15_written : BTreeMap<(u32, u32, u32), u32>,
     ram : Vec<u8>,
     wram : Vec<u8>,
-    palette : Vec<u8>,
-    oam : Vec<u8>,
-    /// Plain memory for now: on the DS the areas share banks that the game
-    /// assigns to them.
-    vram : Vec<u8>,
+    pub(crate) palette : Vec<u8>,
+    pub(crate) oam : Vec<u8>,
+    pub(crate) vram : Vram,
+    pub video : Video,
     pub io : Io,
     pub arm7 : Arm7,
     pub dma : [Position; 4],
@@ -55,7 +54,8 @@ impl Default for Memory {
             wram : vec![0; WRAM_SIZE],
             palette : vec![0; PALETTE_SIZE],
             oam : vec![0; OAM_SIZE],
-            vram : vec![0; VRAM_SIZE],
+            vram : Vram::default(),
+            video : Video::default(),
             io : Io::default(),
             arm7 : Arm7::default(),
             dma : Default::default(),
@@ -77,7 +77,6 @@ impl Memory {
             2 => Some((&mut self.ram, addr as usize % RAM_SIZE)),
             3 => Some((&mut self.wram, addr as usize % WRAM_SIZE)),
             5 => Some((&mut self.palette, addr as usize % PALETTE_SIZE)),
-            6 => Some((&mut self.vram, vram_offset(addr))),
             7 => Some((&mut self.oam, addr as usize % OAM_SIZE)),
             _ => None,
         };
@@ -90,6 +89,7 @@ impl Memory {
         match addr >> 24 {
             4 => self.io.read(addr, 1) as u8,
             8..=10 => self.gba_slot(addr).to_le_bytes()[addr as usize % 2],
+            6 => self.read_vram::<1>(addr)[0],
             _ => self.at::<1>(addr)[0],
         }
     }
@@ -98,6 +98,7 @@ impl Memory {
         match addr >> 24 {
             4 => self.io.read(addr, 2) as u16,
             8..=10 => self.gba_slot(addr),
+            6 => u16::from_le_bytes(self.read_vram(addr)),
             _ => u16::from_le_bytes(*self.at(addr)),
         }
     }
@@ -106,6 +107,7 @@ impl Memory {
         match addr >> 24 {
             4 => self.io.read(addr, 4),
             8..=10 => (self.gba_slot(addr + 2) as u32) << 16 | self.gba_slot(addr) as u32,
+            6 => u32::from_le_bytes(self.read_vram(addr)),
             _ => u32::from_le_bytes(*self.at(addr)),
         }
     }
@@ -113,6 +115,7 @@ impl Memory {
     pub fn write8(&mut self, addr : u32, value : u8) {
         match addr >> 24 {
             4 => self.write_io(addr, 1, value as u32),
+            5..=7 => {}  // display memory ignores single bytes
             8..=10 => {} // nothing in the GBA slot
             _ => *self.at(addr) = [value],
         }
@@ -121,6 +124,7 @@ impl Memory {
     pub fn write16(&mut self, addr : u32, value : u16) {
         match addr >> 24 {
             4 => self.write_io(addr, 2, value as u32),
+            6 => self.write_vram(addr, value.to_le_bytes()),
             8..=10 => {}
             _ => *self.at(addr) = value.to_le_bytes(),
         }
@@ -129,6 +133,7 @@ impl Memory {
     pub fn write32(&mut self, addr : u32, value : u32) {
         match addr >> 24 {
             4 => self.write_io(addr, 4, value),
+            6 => self.write_vram(addr, value.to_le_bytes()),
             8..=10 => {}
             _ => *self.at(addr) = value.to_le_bytes(),
         }
@@ -136,12 +141,25 @@ impl Memory {
 
     fn write_io(&mut self, addr : u32, size : u32, value : u32) {
         self.io.write(addr, size, value);
+        if addr < VRAMCNT_END && addr + size > VRAMCNT {
+            self.vram.configure(self.io.vram_controls());
+        }
         if let Some(channel) = self.io.dma_start.take() {
             dma::start(self, channel);
         }
         if self.io.card.has_data() {
             dma::card_ready(self);
         }
+    }
+
+    fn read_vram<const N : usize>(&self, addr : u32) -> [u8; N] {
+        let (area, offset) = cpu_area(addr);
+        self.vram.read(area, offset)
+    }
+
+    fn write_vram<const N : usize>(&mut self, addr : u32, value : [u8; N]) {
+        let (area, offset) = cpu_area(addr);
+        self.vram.write(area, offset, value);
     }
 
     /// The halfword at `addr` in the empty GBA slot: the ROM area shows the
@@ -166,17 +184,6 @@ impl Memory {
     /// Reads `len` bytes starting at `addr`.
     pub fn dump(&mut self, addr : u32, len : usize) -> Vec<u8> {
         (addr..).take(len).map(|at| self.read8(at)).collect()
-    }
-}
-
-/// Offset from 0x06000000 after removing repetitions within each area.
-fn vram_offset(addr : u32) -> usize {
-    let offset = addr as usize & 0xFF_FFFF;
-    match offset >> 21 {
-        0 => offset & 0x07_FFFF,             // engine A backgrounds, 512 KiB
-        2 => offset & 0x43_FFFF,             // engine A objects, 256 KiB
-        area @ (1 | 3) => area << 21 | offset & 0x01_FFFF, // engine B, 128 KiB each
-        _ => offset,
     }
 }
 
@@ -227,10 +234,10 @@ mod tests {
         assert_eq!(mem.read32(0x0240_0010), 1);
         mem.write32(0x01FF_8000, 2);
         assert_eq!(mem.read32(0x0000_0000), 2);
+        mem.write8(0x0400_0240, 0x81); // bank A: backgrounds of engine A
         mem.write16(0x0600_0002, 3);
+        mem.write8(0x0600_0002, 4); // ignored
         assert_eq!((mem.read16(0x0608_0002), mem.read16(0x0620_0002)), (3, 0));
-        mem.write8(0x0640_0001, 4);
-        assert_eq!((mem.read8(0x0644_0001), mem.read8(0x0600_0001)), (4, 0));
 
         mem.write32(0x027E_0000, 5);
         mem.dtcm_base = Some(0x027E_0000);
