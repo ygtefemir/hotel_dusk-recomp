@@ -50,11 +50,11 @@ Bölge sınırlarına ben karar veririm. Bir dosyanın hangi bölgeye girdiği b
 - Pencere kurulumu (çizim mantığı hariç)
 - Log formatı ve hata tipleri
 - Test fixture'ları ve karşılaştırma araçları (hex diff gibi)
+- ROM, header, overlay ve FNT/FAT ayrıştırma, testleriyle birlikte (tasarımı ben onaylarım)
 
 Bir adım tek bir fonksiyon ya da birim olsun, genelde 40 satırı geçmesin. Her adımdan sonra dur ve onay bekle. Her değişikliğe 1–3 cümle ekle: ne yaptın, neden, hangi alternatifi seçmedin.
 
 **Öğrenme bölgesi: kodu ben yazarım, sen yol gösterirsin**
-- ROM, header ve overlay ayrıştırma
 - ARM/Thumb komut çözücü ve semantiği
 - Lifter, kod üretimi, fonksiyon keşfi, indirect call dispatch
 - Runtime: bellek haritası, IO, kesmeler, BIOS HLE, ARM7
