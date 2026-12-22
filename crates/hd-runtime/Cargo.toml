@@ -10,6 +10,8 @@ hd-rom.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Window, picture and mouse
 minifb = "0.28"
+# Speakers
+cpal = "0.18"
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

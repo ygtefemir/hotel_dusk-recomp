@@ -17,6 +17,10 @@ const BOOK_HEIGHT : usize = WIDTH;
 /// GBATEK, "DS Video Stuff": 59.8261 pictures per second.
 const FRAME_TIME : Duration = Duration::from_nanos(16_715_113);
 
+/// The game makes up for a delay up to this by a few faster pictures, because
+/// the speakers do not wait for it. A longer one is only a pause.
+const MAX_LATE : Duration = Duration::from_millis(50);
+
 /// The pixel of the console at a place in the book: which screen, x and y.
 fn console_pixel(x : usize, y : usize) -> (usize, usize, usize) {
     (x / PAGE_WIDTH, WIDTH - 1 - y, x % PAGE_WIDTH)
@@ -96,10 +100,10 @@ fn output(shared : Arc<Mutex<Shared>>) -> Output {
         let picture = book(screens);
         next += FRAME_TIME;
         let now = Instant::now();
-        match next.checked_duration_since(now) {
-            Some(wait) => std::thread::sleep(wait),
-            None => next = now, // too slow: do not try to catch up
+        if now > next + MAX_LATE {
+            next = now;
         }
+        std::thread::sleep(next.saturating_duration_since(now));
         let mut shared = shared.lock().unwrap();
         shared.picture = picture;
         shared.input

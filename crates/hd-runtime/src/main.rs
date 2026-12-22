@@ -1,5 +1,6 @@
 //! Runs the game in a window, or without one for a number of frames.
 
+mod speaker;
 mod wav;
 mod window;
 
@@ -33,7 +34,13 @@ fn main() -> ExitCode {
         }
     };
     let result = match frames {
-        None => window::run(move |output| start(Path::new(&path), None, Some(output), sound)),
+        None => {
+            // A PC without speakers can still show the game
+            let speaker = speaker::open().inspect_err(|e| eprintln!("ses açılamadı, oyun sessiz: {e}")).ok();
+            let (speaker, _stream) = speaker.unzip();
+            let sound = both(speaker, sound);
+            window::run(move |output| start(Path::new(&path), None, Some(output), sound))
+        }
         // The run stops when the last frame begins to be shown
         Some(frames) => {
             let picture = args.get(2).cloned().map(|file| window::save_picture(file, frames.saturating_sub(1)));
@@ -46,6 +53,17 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Gives the sound to the speakers and to the file, if they are there.
+fn both(speaker : Option<SoundOutput>, file : Option<SoundOutput>) -> Option<SoundOutput> {
+    match (speaker, file) {
+        (Some(mut speaker), Some(mut file)) => Some(Box::new(move |samples| {
+            speaker(samples);
+            file(samples);
+        })),
+        (speaker, file) => speaker.or(file),
     }
 }
 
