@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+/// Functions of the game that the runtime replaces: they exchange the stack,
+/// which C code cannot do. The names are declared in hd_runtime.h.
+const REPLACED: [(u32, &str); 2] = [(0x020C_42E0, "save_context"), (0x020C_432C, "load_context")];
+
 /// Writes these files to `dir`:
 /// - `arm9_XXXX.c`: functions at 0xXXXX0000-0xXXXXFFFF that are always loaded
 /// - `ovNN.c`: functions of an overlay
@@ -43,16 +47,26 @@ pub fn translate(modules: &[Module], entry: u32, dir: &Path) -> Result<(), Strin
         extract::write(&path, content.as_bytes())?;
         changed += 1;
     }
-    let missing = all.iter().filter(|f| !f.problems.is_empty()).count();
+    let missing = all.iter().filter(|f| !f.problems.is_empty() && replacement(f.addr).is_none()).count();
     println!("{} fonksiyon çevrildi, {missing} tanesi eksik komut yüzünden boş bırakıldı", all.len() - missing);
     println!("{}: {} dosya, {changed} tanesi değişti", dir.display(), files.len());
     Ok(())
+}
+
+fn replacement(addr: u32) -> Option<&'static str> {
+    REPLACED.iter().find(|(replaced, _)| *replaced == addr).map(|(_, name)| *name)
 }
 
 /// C code of one function. If something in it is not supported yet, the
 /// function only stops the program when it is called.
 fn function(modules: &[Module], known: &BTreeSet<(usize, u32)>, found: &Found) -> Result<String, String> {
     let name_here = name(modules, found.module, found.addr);
+    if let Some(runtime) = replacement(found.addr) {
+        return Ok(format!(
+            "void {name_here}(Cpu *cpu, Memory *mem) {{\n    enter(cpu, mem, {:#x}u);\n    {runtime}(cpu, mem);\n}}\n",
+            found.addr
+        ));
+    }
     if let Some((at, reason)) = found.problems.first() {
         return Ok(format!(
             "/* {at:08x}: {reason} */\nvoid {name_here}(Cpu *cpu, Memory *mem) {{\n    \

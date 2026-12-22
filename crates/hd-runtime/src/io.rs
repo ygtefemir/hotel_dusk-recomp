@@ -84,6 +84,13 @@ impl Io {
         self.set(at, self.get(at) | 1 << (bit % 16));
     }
 
+    /// Whether an interrupt is requested and nothing but the CPU itself can
+    /// hold it back. GBATEK, "DS Interrupts".
+    pub fn interrupt_pending(&self) -> bool {
+        let both = |half : u32| self.get(IE + half) & self.get(IF + half) != 0;
+        self.get(IME) & 1 == 1 && (both(0) || both(2))
+    }
+
     /// `size` is 1, 2 or 4 bytes and `addr` a multiple of it.
     pub fn read(&mut self, addr : u32, size : u32) -> u32 {
         if addr == IPCFIFORECV {

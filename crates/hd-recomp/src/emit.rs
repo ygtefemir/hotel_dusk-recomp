@@ -98,8 +98,8 @@ fn body(
         Op::Alu { op, set_flags, rd, rn, operand } => alu(addr, op, set_flags, rd, rn, operand),
         Op::Load { width, user: false, rd, addr: at } => load(addr, width, rd, at),
         Op::Store { width, user: false, rd, addr: at } => store(addr, width, rd, at),
-        Op::Block { load, base, regs, add, before, writeback, user: false } => {
-            block(load, base, regs, add, before, writeback)
+        Op::Block { load, base, regs, add, before, writeback, user } => {
+            block(load, base, regs, add, before, writeback, user)
         }
         Op::Mul { .. }
         | Op::MulLong { .. }
@@ -362,6 +362,10 @@ fn address(at: u32, address: Address) -> Result<(String, String), String> {
 }
 
 fn load(at: u32, width: Width, rd: Reg, from: Address) -> Result<String, String> {
+    let pop = Address { base: SP, offset: Offset::Imm(4), add: true, index: Index::Post };
+    if rd == PC && from == pop && width == Width::Word {
+        return Ok("uint32_t sp = cpu->r[13]; cpu->r[15] = load32(mem, sp); cpu->r[13] = sp + 4; return;".to_string());
+    }
     if rd == PC {
         let what = match from.base {
             SP => "ldr pc ile dönüş",
@@ -397,9 +401,22 @@ fn store(at: u32, width: Width, rd: Reg, to: Address) -> Result<String, String> 
     Ok(format!("{setup}{name}(mem, addr, cpu->r[{}]); {update}", rd.0).trim_end().to_string())
 }
 
-fn block(load: bool, base: Reg, regs: u16, add: bool, before: bool, writeback: bool) -> Result<String, String> {
+/// LDM and STM. With `user` they access R13 and R14 of user mode, whatever the
+/// current mode is.
+fn block(
+    load: bool,
+    base: Reg,
+    regs: u16,
+    add: bool,
+    before: bool,
+    writeback: bool,
+    user: bool,
+) -> Result<String, String> {
     let has = |reg: Reg| regs >> reg.0 & 1 == 1;
-    if base == PC || (writeback && has(base)) || (!load && has(PC)) || (load && has(PC) && base != SP) {
+    // The interrupt handler loads its base together with a whole thread; the
+    // loaded value is the one that thread expects
+    let writeback = writeback && !(user && load && has(base));
+    if base == PC || (user && has(PC)) || (writeback && has(base)) || (!load && has(PC)) || (load && has(PC) && base != SP) {
         return Err("bu register listesi henüz desteklenmiyor".to_string());
     }
     let size = regs.count_ones() * 4;
@@ -413,10 +430,11 @@ fn block(load: bool, base: Reg, regs: u16, add: bool, before: bool, writeback: b
     let mut c = format!("uint32_t base = cpu->r[{}]; uint32_t addr = {start}; ", base.0);
     for (slot, reg) in (0..16).filter(|&n| has(Reg(n))).enumerate() {
         let at = slot * 4;
+        let reg = if user && reg >= 13 { format!("*user_register(cpu, {reg})") } else { format!("cpu->r[{reg}]") };
         let _ = if load {
-            write!(c, "cpu->r[{reg}] = mem_read32(mem, (addr + {at}) & ~3u); ")
+            write!(c, "{reg} = mem_read32(mem, (addr + {at}) & ~3u); ")
         } else {
-            write!(c, "mem_write32(mem, (addr + {at}) & ~3u, cpu->r[{reg}]); ")
+            write!(c, "mem_write32(mem, (addr + {at}) & ~3u, {reg}); ")
         };
     }
     if writeback {

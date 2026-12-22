@@ -3,7 +3,7 @@
 use crate::{Cpu, Memory};
 
 /// Signature shared by all generated functions.
-type GeneratedFn = unsafe extern "C" fn(*mut Cpu, *mut Memory);
+pub type GeneratedFn = unsafe extern "C" fn(*mut Cpu, *mut Memory);
 
 /// One translated function. Must match `Function` in `include/hd_runtime.h`.
 #[repr(C)]
@@ -48,16 +48,28 @@ fn find(functions : &[Function], loaded : &[u32], addr : u32) -> Result<Generate
     }
 }
 
+/// Where functions return to when the runtime calls them.
+const RETURN_ADDRESS : u32 = 0xFFFF_FFF0;
+
 /// Calls the game function at `addr` the way `BL` would. Panics if it is not
 /// translated or does not return to the caller.
 pub fn call(addr : u32, cpu : &mut Cpu, mem : &mut Memory) {
-    const RETURN_ADDRESS : u32 = 0xFFFF_FFF0;
-    let run = find(functions(), &mem.overlays, addr).unwrap_or_else(|e| panic!("{e}"));
-    cpu.r[14] = RETURN_ADDRESS;
     // SAFETY: both pointers come from live, exclusive references, and the
     // generated code only uses them during the call.
-    unsafe { run(cpu, mem) };
-    assert_eq!(cpu.r[15], RETURN_ADDRESS, "{addr:#010x} yanlış adrese döndü");
+    unsafe { call_raw(addr, cpu, mem) };
+}
+
+/// Like `call`, for code that itself runs inside a call.
+///
+/// # Safety
+/// The pointers must be those `call` passed on, and the caller must not hold
+/// references made from them: other threads of the game may run meanwhile.
+pub unsafe fn call_raw(addr : u32, cpu : *mut Cpu, mem : *mut Memory) {
+    unsafe {
+        (*cpu).r[14] = RETURN_ADDRESS;
+        call_indirect(cpu, mem, addr);
+        assert_eq!((*cpu).r[15], RETURN_ADDRESS, "{addr:#010x} yanlış adrese döndü");
+    }
 }
 
 // Entry points for the generated C code, declared in include/hd_runtime.h. A
@@ -65,7 +77,11 @@ pub fn call(addr : u32, cpu : &mut Cpu, mem : &mut Memory) {
 
 /// Runs the function at `addr`; LR is already set.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn call_indirect(cpu : *mut Cpu, mem : *mut Memory, addr : u32) {
+pub unsafe extern "C" fn call_indirect(cpu : *mut Cpu, mem : *mut Memory, addr : u32) {
+    #[cfg(test)]
+    if let Some((_, run)) = crate::threads::tests::GAME.iter().find(|(at, _)| *at == addr) {
+        return unsafe { run(cpu, mem) };
+    }
     // SAFETY: `mem` is the pointer `call` passed in; the borrow ends before
     // the function runs.
     let run = find(functions(), unsafe { &(*mem).overlays }, addr).unwrap_or_else(|e| panic!("{e}"));

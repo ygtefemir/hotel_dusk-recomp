@@ -1,6 +1,8 @@
 use crate::arm7::Arm7;
 use crate::io::Io;
+use crate::threads::Threads;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const ITCM_SIZE : usize = 0x8000;
 const DTCM_SIZE : usize = 0x4000;
@@ -22,8 +24,8 @@ pub struct Memory {
     pub dtcm_base : Option<u32>,
     /// CP15 control register, only remembered.
     pub cp15_control : u32,
-    /// CP15 protection registers by (CRn, CRm, op2), only remembered.
-    pub cp15_protection : BTreeMap<(u32, u32, u32), u32>,
+    /// Other CP15 registers by (CRn, CRm, op2), as they were written.
+    pub cp15_written : BTreeMap<(u32, u32, u32), u32>,
     ram : Vec<u8>,
     wram : Vec<u8>,
     palette : Vec<u8>,
@@ -33,6 +35,7 @@ pub struct Memory {
     vram : Vec<u8>,
     pub io : Io,
     pub arm7 : Arm7,
+    pub threads : Arc<Threads>,
     /// Ids of the overlays whose code is in memory right now.
     pub overlays : Vec<u32>,
 }
@@ -44,7 +47,7 @@ impl Default for Memory {
             dtcm : vec![0; DTCM_SIZE],
             dtcm_base : None,
             cp15_control : 0x78,
-            cp15_protection : BTreeMap::new(),
+            cp15_written : BTreeMap::new(),
             ram : vec![0; RAM_SIZE],
             wram : vec![0; WRAM_SIZE],
             palette : vec![0; PALETTE_SIZE],
@@ -52,6 +55,7 @@ impl Default for Memory {
             vram : vec![0; VRAM_SIZE],
             io : Io::default(),
             arm7 : Arm7::default(),
+            threads : Arc::default(),
             overlays : Vec::new(),
         }
     }

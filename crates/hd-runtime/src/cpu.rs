@@ -76,7 +76,7 @@ impl Cpu {
     }
 }
 
-// Entry points for the generated C code. SAFETY for both: `cpu` is the pointer
+// Entry points for the generated C code. SAFETY for all of them: `cpu` is the pointer
 // that `call` passed in, which is not used elsewhere while C code runs.
 
 #[unsafe(no_mangle)]
@@ -94,6 +94,16 @@ unsafe extern "C" fn write_psr(cpu : *mut Cpu, spsr : u32, fields : u32, value :
         *old = *old & !mask | value & mask;
     } else {
         cpu.set_cpsr(cpu.cpsr() & !mask | value & mask);
+    }
+}
+
+/// R13 or R14 of user mode, which are not in `r` while another mode is active.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn user_register(cpu : *mut Cpu, n : u32) -> *mut u32 {
+    let cpu = unsafe { &mut *cpu };
+    match bank(cpu.mode) {
+        0 => &mut cpu.r[n as usize],
+        _ => &mut cpu.banks[0][n as usize - 13],
     }
 }
 
@@ -116,6 +126,22 @@ mod tests {
         assert_eq!((cpu.r[13], *cpu.spsr(), cpu.irq_disabled), (200, 0x1F, false));
         cpu.set_cpsr(0x1F);
         assert_eq!((cpu.r[13], cpu.cpsr()), (100, 0x1F));
+    }
+
+    /// The user registers are the same ones before and after a mode switch.
+    #[test]
+    fn user_registers_in_any_mode() {
+        let mut cpu = Cpu::default();
+        cpu.r[13] = 100;
+        cpu.set_cpsr(0x12);
+        cpu.r[13] = 200;
+        unsafe {
+            assert_eq!(*user_register(&mut cpu, 13), 100);
+            *user_register(&mut cpu, 14) = 5;
+        }
+        cpu.set_cpsr(0x1F);
+        assert_eq!((cpu.r[13], cpu.r[14]), (100, 5));
+        assert_eq!(unsafe { *user_register(&mut cpu, 13) }, 100);
     }
 
     /// Only the selected bytes of a status register change.

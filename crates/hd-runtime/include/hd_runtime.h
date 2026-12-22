@@ -35,6 +35,13 @@ void tick(Cpu *cpu, Memory *mem);
 uint32_t read_psr(const Cpu *cpu, uint32_t spsr);
 void write_psr(Cpu *cpu, uint32_t spsr, uint32_t fields, uint32_t value);
 
+/* R13 or R14 of user mode, whatever the current mode is. */
+uint32_t *user_register(Cpu *cpu, uint32_t n);
+
+/* Take the place of the game functions that switch between threads. */
+void save_context(Cpu *cpu, Memory *mem);
+void load_context(Cpu *cpu, Memory *mem);
+
 /* System control coprocessor. */
 uint32_t cp15_read(Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2);
 void cp15_write(Cpu *cpu, Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t value);

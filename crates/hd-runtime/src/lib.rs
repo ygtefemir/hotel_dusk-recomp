@@ -7,6 +7,7 @@ mod io;
 mod memory;
 pub mod report;
 mod system;
+mod threads;
 
 pub use cpu::Cpu;
 pub use dispatch::call;
