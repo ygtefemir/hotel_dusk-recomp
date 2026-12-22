@@ -86,10 +86,11 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         let a_is_upper = mem.io.get(POWCNT1) >> 15 == 1;
         for engine in 0..2 {
             let view = view(mem, engine, line);
-            let picture = view.compose();
+            let picture = view.compose(true);
             let colors = view.show(&picture);
             if engine == 0 && let Some(control) = mem.video.capture {
-                capture_line(mem, control, line, &picture);
+                let stored = if fades_twice(mem) { view.compose(false) } else { picture };
+                capture_line(mem, control, line, &stored);
             }
             let screen = if (engine == 0) == a_is_upper { 0 } else { 1 };
             mem.video.screens[screen][line * WIDTH..][..WIDTH].copy_from_slice(&colors);
@@ -104,6 +105,22 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         mem.video.scene = raster::draw(&mem.io, &mem.vram, &mem.io.geometry.ready);
     }
     mem.video.output = Some(output);
+}
+
+/// Whether both engines make their picture brighter or darker by the same
+/// amount. The game shows one page live and the other from the picture stored
+/// a frame before, and swaps them all the time. In a fade the stored one would
+/// be darkened twice, so that both pages flicker. The DS probably does that
+/// too: in GBATEK, "DS Video Display System Block Diagram", the capture comes
+/// after the effects, and in its other fades the game counts on that: there
+/// only engine A gets darker. Here a picture is stored without the fade if
+/// engine B would repeat it.
+fn fades_twice(mem : &Memory) -> bool {
+    let [a, b] = [0, ENGINE_B].map(|engine| {
+        let kind = mem.io.get(BASE + engine + BLDCNT) >> 6 & 3;
+        (kind, mem.io.get(BASE + engine + BLDY) & 0x1F)
+    });
+    a == b && a.0 >= 2 && a.1 > 0
 }
 
 /// Stores a line of the picture in a bank of video memory. GBATEK, "DS Video
@@ -301,8 +318,9 @@ impl Engine<'_> {
         std::array::from_fn(|x| rgb(self.vram.read16(Area::Plain, start + x * 2)))
     }
 
-    /// Display mode 1: puts the layers on top of each other.
-    fn compose(&self) -> [Rgb; WIDTH] {
+    /// Display mode 1: puts the layers on top of each other. `fade` is false to
+    /// leave out what BLDY does.
+    fn compose(&self, fade : bool) -> [Rgb; WIDTH] {
         let mut layers : Vec<(usize, u16, Layer)> = (0..4)
             .filter(|bg| self.control >> (8 + bg) & 1 == 1)
             .filter_map(|bg| Some((bg, self.register(BG_CONTROL + 2 * bg as u32) & 3, self.background(bg)?)))
@@ -313,7 +331,7 @@ impl Engine<'_> {
         let effects = Effects {
             control : self.register(BLDCNT),
             factors : self.register(BLDALPHA) as u32,
-            brightness : (self.register(BLDY) as u32 & 0x1F).min(16),
+            brightness : if fade { (self.register(BLDY) as u32 & 0x1F).min(16) } else { 0 },
         };
         let backdrop = self.standard_color(0);
         let scene : Option<[Pixel; WIDTH]> = self.has_scene().then(|| std::array::from_fn(|x| self.scene_pixel(x)));
@@ -679,7 +697,7 @@ mod tests {
 
     fn draw_line(mem : &Memory, engine : usize, line : usize) -> [u32; WIDTH] {
         let view = view(mem, engine, line);
-        view.show(&view.compose())
+        view.show(&view.compose(true))
     }
 
     const RED : u16 = 0x1F;
@@ -856,5 +874,25 @@ mod tests {
         assert_eq!(mem.read32(DISPCAPCNT), 0x0032_0010);
         mem.write16(BASE + BG_SCROLL, 0x1FF);
         assert_eq!(line(&mem, 0, 2), ".R");
+    }
+
+    /// In a fade of both engines the picture is stored as it was before; a fade
+    /// of only one of them is stored with it.
+    #[test]
+    fn capture_without_the_fade() {
+        for (other, stored) in [(8, 0x801F), (0, 0x8010)] {
+            let mut mem = memory(0x108);
+            mem.video.scene = vec![Pixel { color : [63, 0, 0], alpha : 31 }; WIDTH * HEIGHT];
+            for (engine, amount) in [(0, 8), (ENGINE_B, other)] {
+                mem.write16(BASE + engine + BLDCNT, 0x00FF); // everything gets darker
+                mem.write16(BASE + engine + BLDY, amount);
+            }
+            mem.write8(0x0400_0242, 0x80);
+            mem.write32(DISPCAPCNT, 0x8032_0010);
+            mem.video.output = Some(Box::new(|_| Input::default()));
+            line_started(&mut mem, 0);
+            assert_eq!(mem.video.screens[1][0] >> 16, 32 << 2 | 32 >> 4);
+            assert_eq!(mem.read16(0x0684_0000), stored);
+        }
     }
 }
