@@ -83,10 +83,16 @@ fn is_translucent(polygon : &Polygon) -> bool {
     (1..31).contains(&(polygon.attributes >> 16 & 0x1F)) || matches!(polygon.texture >> 26 & 7, 1 | 6)
 }
 
-/// The whole numbers `a + (b - a) * at / length`, rounded down, for one `at`
-/// after the other.
+/// While a polygon is drawn, the x of its corners has 6 more bits, which count
+/// 64ths of a pixel. Without them the texture would start at a slightly wrong
+/// place in every row, and straight lines in it would look like dots.
+const PART_BITS : u32 = 6;
+
+/// The whole numbers `a + (b - a) * at / length`, rounded down, for every
+/// 64th `at`, but never beyond `a` and `b`.
 struct Steps {
     value : i64,
+    limits : (i64, i64),
     /// What is missing to the exact value, in parts of `length`.
     rest : i64,
     step : (i64, i64),
@@ -97,11 +103,11 @@ impl Steps {
     fn new(a : i64, b : i64, at : i64, length : i64) -> Steps {
         let split = |sum : i64| (sum.div_euclid(length), sum.rem_euclid(length));
         let (value, rest) = split((b - a) * at);
-        Steps { value : a + value, rest, step : split(b - a), length }
+        Steps { value : a + value, limits : (a.min(b), a.max(b)), rest, step : split((b - a) << PART_BITS), length }
     }
 
     fn next(&mut self) -> i64 {
-        let value = self.value;
+        let value = self.value.clamp(self.limits.0, self.limits.1);
         self.value += self.step.0;
         self.rest += self.step.1;
         if self.rest >= self.length {
@@ -126,7 +132,7 @@ impl Target<'_> {
     /// Lines and columns belong to a polygon from its first edge up to, but
     /// without, its last one, so neighbours do not overlap.
     fn polygon(&mut self, polygon : &Polygon) {
-        let corners = &polygon.corners;
+        let corners : Vec<_> = polygon.corners.iter().map(|corner| Corner { x : corner.x << PART_BITS, ..*corner }).collect();
         let edges = (0..corners.len()).map(|n| (&corners[n], &corners[(n + 1) % corners.len()]));
         if polygon.thin {
             let key = |corner : &&Corner| (corner.y, corner.x);
@@ -152,7 +158,7 @@ impl Target<'_> {
                     right = point;
                 }
             }
-            self.span(polygon, y, &left, &right, right.x - left.x);
+            self.span(polygon, y, &left, &right, 0);
         }
     }
 
@@ -161,12 +167,12 @@ impl Target<'_> {
     fn line(&mut self, polygon : &Polygon, a : &Corner, b : &Corner) {
         let height = b.y - a.y;
         if height == 0 {
-            return self.span(polygon, a.y, a, b, (b.x - a.x).max(1));
+            return self.span(polygon, a.y, a, b, 1);
         }
         for y in a.y.max(0)..b.y {
             let mut ends = [y, y + 1].map(|y| self.between(a, b, y - a.y, height));
             ends.sort_by_key(|end| end.x);
-            self.span(polygon, y, &ends[0], &ends[1], (ends[1].x - ends[0].x).max(1));
+            self.span(polygon, y, &ends[0], &ends[1], 1);
         }
     }
 
@@ -190,25 +196,29 @@ impl Target<'_> {
         }
     }
 
-    /// Draws `count` pixels of a row, starting at `left`.
-    fn span(&mut self, polygon : &Polygon, y : i64, left : &Corner, right : &Corner, count : i64) {
+    /// Draws the pixels of a row from `left` up to, but without, `right`; at
+    /// least `least` of them.
+    fn span(&mut self, polygon : &Polygon, y : i64, left : &Corner, right : &Corner, least : i64) {
         if !(0..HEIGHT as i64).contains(&y) {
             return;
         }
         let length = (right.x - left.x).max(1);
-        let first = left.x.max(0);
-        let columns = first..(left.x + count).min(WIDTH as i64);
+        let (start, end) = (left.x >> PART_BITS, right.x >> PART_BITS);
+        let first = start.max(0);
+        let columns = first..end.max(start + least).min(WIDTH as i64);
+        // The first pixel begins a little before the edge
+        let inside = |x : i64| (x << PART_BITS) - left.x;
         let at = |x : i64| y as usize * WIDTH + x as usize;
         if left.w != right.w {
             for x in columns {
-                let point = self.between(left, right, x - left.x, length);
+                let point = self.between(left, right, inside(x).max(0), length);
                 self.pixel(polygon, at(x), &point);
             }
             return;
         }
         // Everything at the same distance: the same results in even steps,
         // without a division for each pixel
-        let steps = |a : i64, b : i64| Steps::new(a, b, first - left.x, length);
+        let steps = |a : i64, b : i64| Steps::new(a, b, inside(first), length);
         let mut depth = steps(left.depth, right.depth);
         let mut values : [Steps; 5] = std::array::from_fn(|n| steps(left.values[n], right.values[n]));
         for x in columns {
@@ -400,14 +410,49 @@ mod tests {
         (pixel.color, pixel.alpha)
     }
 
-    /// Steps give what a division gives, for rising and falling values.
+    /// Steps give what a division gives, for rising and falling values, and
+    /// begin at the first value when the first pixel is before the edge.
     #[test]
     fn steps_are_exact() {
-        for (a, b, length) in [(0, 100, 7), (100, -33, 9), (5, 5, 3), (-1, 1, 256), (0xFFFFFF, 0, 255)] {
-            for start in [0, 2] {
+        for (a, b, length) in [(0, 100, 450), (100, -33, 577), (5, 5, 192), (-1, 1, 1 << 14), (0xFFFFFF, 0, 16321)] {
+            for start in [-63, 0, 130] {
                 let mut steps = Steps::new(a, b, start, length);
-                assert!((start..length).all(|at| steps.next() == a + ((b - a) * at).div_euclid(length)));
+                let exact = |at : i64| a + ((b - a) * at.max(0)).div_euclid(length);
+                assert!((start..length).step_by(64).all(|at| steps.next() == exact(at)));
             }
+        }
+    }
+
+    /// Upright stripes in a texture stay straight next to a slanted edge.
+    #[test]
+    fn slanted_edges() {
+        let mut mem = memory();
+        mem.write32(0x0400_0240, 0x0000_0080);
+        // 8x8 pixels: the left half is red, the right half white
+        (0..8).for_each(|line| mem.write32(0x0680_0000 + line * 4, 0x2222_1111));
+        mem.write8(0x0400_0240, 0x83);
+        mem.write8(0x0400_0244, 0x80);
+        mem.write16(0x0688_0002, RED as u16);
+        mem.write16(0x0688_0004, WHITE as u16);
+        mem.write8(0x0400_0244, 0x83);
+        mem.write32(TEXTURE, 3 << 26 | 1 << 16);
+        mem.write32(PALETTE, 0);
+        mem.write32(POLYGON_ATTR, SOLID_POLYGON);
+        mem.write32(COLOR, WHITE);
+        mem.write32(BEGIN, 1);
+        // The left edge leans by 7 pixels in 12 rows. The texture is magnified
+        // 4 times and moved by half a pixel, so that no pixel is on a border
+        for (x, y, column) in [(-16_i32, 16_i32, 0), (-2, -16, 112), (16, -16, 256), (16, 16, 256)] {
+            mem.write32(TEXTURE_PLACE, column * 4 + 2);
+            let pair = (x * 256) as u16 as u32 | ((y * 256) as u32) << 16;
+            mem.write32(VERTEX, pair);
+            mem.write32(VERTEX, 0);
+        }
+        let seen = picture(&mut mem);
+        // The first pixel of a row has the color of the edge
+        for (y, row) in seen.chunks(WIDTH).enumerate() {
+            let first = row.iter().position(|pixel| pixel.alpha > 0).unwrap();
+            assert!((first + 1..WIDTH).all(|x| (row[x].color[1] == 0) == (x / 16 % 2 == 0)), "row {y}");
         }
     }
 

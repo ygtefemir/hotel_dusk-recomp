@@ -1,5 +1,6 @@
 //! Runs the game in a window, or without one for a number of frames.
 
+mod screen;
 mod speaker;
 mod wav;
 mod window;

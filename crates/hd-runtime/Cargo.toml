@@ -8,8 +8,11 @@ publish.workspace = true
 hd-rom.workspace = true
 # The standard library does not know the local time
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# Window, picture and mouse
-minifb = "0.28"
+# Window, mouse and keyboard
+winit = "0.30"
+# Graphics card; its answers come as futures, pollster waits for them
+wgpu = "31"
+pollster = "1"
 # Speakers
 cpal = "0.18"
 

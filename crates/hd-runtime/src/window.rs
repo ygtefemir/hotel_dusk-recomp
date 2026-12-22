@@ -4,10 +4,16 @@
 //! The console is held like a book, turned by 90 degrees: the upper screen is
 //! the left page and the touch screen the right one.
 
+use crate::screen::{Place, Screen};
 use hd_runtime::video::{HEIGHT, Input, Output, Pen, WIDTH};
-use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{MouseButton, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
 
 /// Size of a page, which is a screen on its side.
 const PAGE_WIDTH : usize = HEIGHT;
@@ -48,62 +54,185 @@ fn pen(x : f32, y : f32) -> Pen {
     (screen == 1).then_some((x as u8, y as u8))
 }
 
-/// Keys and the buttons they press. GBATEK, "GBA Keypad Input"; X and Y come
+/// Keys by their place on the keyboard, not by what is printed on them, and
+/// the buttons they press. GBATEK, "GBA Keypad Input"; X and Y come
 /// after those. A button for a direction is the one that points there while
 /// the console is held like a book.
-const KEYS : [(Key, u16); 13] = [
-    (Key::X, 1 << 0),          // A
-    (Key::Z, 1 << 1),          // B
-    (Key::LeftShift, 1 << 2),  // SELECT
-    (Key::RightShift, 1 << 2),
-    (Key::Enter, 1 << 3),      // START
-    (Key::Up, 1 << 4),         // right
-    (Key::Down, 1 << 5),       // left
-    (Key::Left, 1 << 6),       // up
-    (Key::Right, 1 << 7),      // down
-    (Key::W, 1 << 8),          // R
-    (Key::Q, 1 << 9),          // L
-    (Key::S, 1 << 10),         // X
-    (Key::A, 1 << 11),         // Y
+const KEYS : [(KeyCode, u16); 13] = [
+    (KeyCode::KeyX, 1 << 0),         // A
+    (KeyCode::KeyZ, 1 << 1),         // B
+    (KeyCode::ShiftLeft, 1 << 2),    // SELECT
+    (KeyCode::ShiftRight, 1 << 2),
+    (KeyCode::Enter, 1 << 3),        // START
+    (KeyCode::ArrowUp, 1 << 4),      // right
+    (KeyCode::ArrowDown, 1 << 5),    // left
+    (KeyCode::ArrowLeft, 1 << 6),    // up
+    (KeyCode::ArrowRight, 1 << 7),   // down
+    (KeyCode::KeyW, 1 << 8),         // R
+    (KeyCode::KeyQ, 1 << 9),         // L
+    (KeyCode::KeyS, 1 << 10),        // X
+    (KeyCode::KeyA, 1 << 11),        // Y
 ];
 
 /// Shared by the window and the game, which run in threads of their own.
 struct Shared {
-    picture : Vec<u32>,
+    /// A finished picture that is not in the window yet.
+    picture : Option<Vec<u32>>,
     input : Input,
+}
+
+/// What the game tells the window.
+enum Event {
+    Picture,
+    Ended,
+}
+
+/// Tells the window that the game has ended, also if it ends with a panic.
+struct End(EventLoopProxy<Event>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        let _ = self.0.send_event(Event::Ended);
+    }
 }
 
 /// Opens the window and runs `game` with the output for its pictures. Ends
 /// the program when the window is closed.
 pub fn run(game : impl FnOnce(Output) -> Result<(), String> + Send + 'static) -> Result<(), String> {
-    let shared = Arc::new(Mutex::new(Shared { picture : vec![0; BOOK_WIDTH * BOOK_HEIGHT], input : Input::default() }));
-    let output = output(shared.clone());
-    let options = WindowOptions { scale : Scale::X2, ..WindowOptions::default() };
-    let mut window =
-        Window::new("Hotel Dusk", BOOK_WIDTH, BOOK_HEIGHT, options).map_err(|e| format!("pencere açılamadı: {e}"))?;
-    window.set_target_fps(120); // so that the mouse is read often enough
-    let game = std::thread::spawn(move || game(output));
+    let events = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
+    let shared = Arc::new(Mutex::new(Shared { picture : None, input : Input::default() }));
+    let (proxy, end) = (events.create_proxy(), End(events.create_proxy()));
+    let output = output(shared.clone(), move || {
+        let _ = proxy.send_event(Event::Picture);
+    });
+    let game = std::thread::spawn(move || {
+        let _end = end;
+        game(output)
+    });
 
-    while window.is_open() && !game.is_finished() {
-        let touched = window.get_mouse_pos(MouseMode::Discard).filter(|_| window.get_mouse_down(MouseButton::Left));
-        let pressed = KEYS.iter().filter(|(key, _)| window.is_key_down(*key));
-        let buttons = pressed.fold(0, |all, (_, button)| all | button);
-        let picture = {
-            let mut shared = shared.lock().unwrap();
-            shared.input = Input { pen : touched.and_then(|(x, y)| pen(x, y)), buttons };
-            shared.picture.clone()
-        };
-        window.update_with_buffer(&picture, BOOK_WIDTH, BOOK_HEIGHT).map_err(|e| e.to_string())?;
-    }
-    if game.is_finished() {
+    let mut book = Book { shared, open : None, mouse : None, held : false, buttons : 0, result : Ok(()), ended : false };
+    events.run_app(&mut book).map_err(|e| e.to_string())?;
+    book.result?;
+    if book.ended {
         return game.join().unwrap_or_else(|_| Err("oyun durdu".into()));
     }
     std::process::exit(0) // the game never ends by itself
 }
 
+/// The window and what the player does in it.
+struct Book {
+    shared : Arc<Mutex<Shared>>,
+    open : Option<(Arc<Window>, Screen)>,
+    /// In pixels of the window.
+    mouse : Option<PhysicalPosition<f64>>,
+    held : bool,
+    buttons : u16,
+    result : Result<(), String>,
+    ended : bool,
+}
+
+impl ApplicationHandler<Event> for Book {
+    /// Comes once, when the program may open windows.
+    fn resumed(&mut self, events : &ActiveEventLoop) {
+        match open(events) {
+            Ok(open) => self.open = Some(open),
+            Err(error) => self.stop(events, Err(format!("pencere açılamadı: {error}"))),
+        }
+    }
+
+    fn user_event(&mut self, events : &ActiveEventLoop, event : Event) {
+        match event {
+            Event::Picture => self.open.iter().for_each(|(window, _)| window.request_redraw()),
+            Event::Ended => {
+                self.ended = true;
+                events.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, events : &ActiveEventLoop, _ : WindowId, event : WindowEvent) {
+        let Some((window, screen)) = &mut self.open else { return };
+        match event {
+            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::Resized(size) => {
+                screen.resize(size.width, size.height);
+                window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                let picture = self.shared.lock().unwrap().picture.take();
+                picture.iter().for_each(|picture| screen.load(picture));
+                if let Err(error) = screen.show() {
+                    self.stop(events, Err(error));
+                }
+                return;
+            }
+            WindowEvent::CursorMoved { position, .. } => self.mouse = Some(position),
+            WindowEvent::MouseInput { state, button : MouseButton::Left, .. } => self.held = state.is_pressed(),
+            // A finger on the monitor
+            WindowEvent::Touch(touch) => {
+                self.mouse = Some(touch.location);
+                self.held = matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let key = KEYS.iter().find(|(key, _)| event.physical_key == PhysicalKey::Code(*key));
+                if let Some((_, button)) = key {
+                    self.buttons = if event.state.is_pressed() { self.buttons | button } else { self.buttons & !button };
+                }
+            }
+            // Other windows get to know when the keys go up
+            WindowEvent::Focused(false) => (self.held, self.buttons) = (false, 0),
+            _ => return,
+        }
+        let pen = self.mouse.filter(|_| self.held).and_then(|mouse| {
+            let (x, y) = in_book(mouse, screen.place());
+            pen(x, y)
+        });
+        self.shared.lock().unwrap().input = Input { pen, buttons : self.buttons };
+    }
+}
+
+impl Book {
+    fn stop(&mut self, events : &ActiveEventLoop, result : Result<(), String>) {
+        self.result = result;
+        events.exit();
+    }
+}
+
+/// Opens the window in the middle of the monitor, as large as four fifths of
+/// it.
+fn open(events : &ActiveEventLoop) -> Result<(Arc<Window>, Screen), String> {
+    let book = (BOOK_WIDTH as u32, BOOK_HEIGHT as u32);
+    let monitor = events.primary_monitor().or_else(|| events.available_monitors().next()).ok_or("monitör yok")?;
+    let room = monitor.size();
+    let scale = crate::screen::place(book, (room.width * 4 / 5, room.height * 4 / 5)).scale.max(1.0);
+    let size = PhysicalSize::new(book.0 as f32 * scale, book.1 as f32 * scale);
+    let options = Window::default_attributes()
+        .with_title("Hotel Dusk")
+        .with_inner_size(size)
+        .with_min_inner_size(PhysicalSize::new(book.0, book.1))
+        .with_visible(false);
+    let window = Arc::new(events.create_window(options).map_err(|e| e.to_string())?);
+    let middle = |start : i32, room : u32, size : u32| start + (room as i32 - size as i32) / 2;
+    let (corner, size) = (monitor.position(), window.outer_size());
+    window.set_outer_position(PhysicalPosition::new(
+        middle(corner.x, room.width, size.width),
+        middle(corner.y, room.height, size.height),
+    ));
+    let screen = Screen::new(window.clone(), book)?;
+    // Black until the first picture is there
+    screen.show()?;
+    window.set_visible(true);
+    Ok((window, screen))
+}
+
+/// The place in the book for one in the window.
+fn in_book(at : PhysicalPosition<f64>, place : Place) -> (f32, f32) {
+    ((at.x as f32 - place.left) / place.scale, (at.y as f32 - place.top) / place.scale)
+}
+
 /// Hands pictures to the window, and holds the game back to the speed of the
-/// console.
-fn output(shared : Arc<Mutex<Shared>>) -> Output {
+/// console. `tell` lets the window know about a new picture.
+fn output(shared : Arc<Mutex<Shared>>, tell : impl Fn() + Send + 'static) -> Output {
     let mut next = Instant::now();
     Box::new(move |screens| {
         let picture = book(screens);
@@ -113,9 +242,13 @@ fn output(shared : Arc<Mutex<Shared>>) -> Output {
             next = now;
         }
         std::thread::sleep(next.saturating_duration_since(now));
-        let mut shared = shared.lock().unwrap();
-        shared.picture = picture;
-        shared.input
+        let input = {
+            let mut shared = shared.lock().unwrap();
+            shared.picture = Some(picture);
+            shared.input
+        };
+        tell();
+        input
     })
 }
 
@@ -165,17 +298,26 @@ mod tests {
         assert_eq!(outside.map(|(x, y)| pen(x, y)), [None; 4]);
     }
 
+    /// The mouse points at the same pixel in a window of any size.
+    #[test]
+    fn mouse_follows_the_size() {
+        let place = Place { left : 100.0, top : 20.0, scale : 2.5 };
+        let at = |x : f64, y : f64| in_book(PhysicalPosition::new(x, y), place);
+        assert_eq!([at(100.0, 20.0), at(350.0, 145.0)], [(0.0, 0.0), (100.0, 50.0)]);
+        assert_eq!(at(99.0, 20.0).0, -0.4);
+    }
+
     /// The game waits for the speed of the console, and gets the input.
     #[test]
     fn output_keeps_the_speed() {
         let input = Input { pen : Some((3, 4)), buttons : 5 };
-        let shared = Arc::new(Mutex::new(Shared { picture : Vec::new(), input }));
-        let mut output = output(shared.clone());
+        let shared = Arc::new(Mutex::new(Shared { picture : None, input }));
+        let mut output = output(shared.clone(), || ());
         let screens = [vec![1; WIDTH * HEIGHT], vec![2; WIDTH * HEIGHT]];
         let start = Instant::now();
         assert!((0..6).all(|_| output(&screens) == input));
         assert!(start.elapsed() >= 5 * FRAME_TIME);
-        let picture = &shared.lock().unwrap().picture;
+        let picture = shared.lock().unwrap().picture.take().unwrap();
         assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH + GAP]], [1, 2]);
     }
 
