@@ -11,8 +11,15 @@ use std::time::{Duration, Instant};
 
 /// Size of a page, which is a screen on its side.
 const PAGE_WIDTH : usize = HEIGHT;
-const BOOK_WIDTH : usize = 2 * PAGE_WIDTH;
+const BOOK_WIDTH : usize = 2 * PAGE_WIDTH + GAP;
 const BOOK_HEIGHT : usize = WIDTH;
+
+/// A thin line between the pages. The game places a picture that covers both
+/// pages 256 pixels apart, not 192, and never draws the part behind the hinge
+/// of the console: such pictures only line up with a gap of 64, which is too
+/// wide to look good.
+const GAP : usize = 4;
+const GAP_COLOR : u32 = 0x20_2020;
 
 /// GBATEK, "DS Video Stuff": 59.8261 pictures per second.
 const FRAME_TIME : Duration = Duration::from_nanos(16_715_113);
@@ -22,20 +29,22 @@ const FRAME_TIME : Duration = Duration::from_nanos(16_715_113);
 const MAX_LATE : Duration = Duration::from_millis(50);
 
 /// The pixel of the console at a place in the book: which screen, x and y.
-fn console_pixel(x : usize, y : usize) -> (usize, usize, usize) {
-    (x / PAGE_WIDTH, WIDTH - 1 - y, x % PAGE_WIDTH)
+/// None between the pages.
+fn console_pixel(x : usize, y : usize) -> Option<(usize, usize, usize)> {
+    let (screen, across) = (x / (PAGE_WIDTH + GAP), x % (PAGE_WIDTH + GAP));
+    (across < PAGE_WIDTH).then_some((screen, WIDTH - 1 - y, across))
 }
 
 /// Both screens as the two pages of a book.
 fn book(screens : &[Vec<u32>; 2]) -> Vec<u32> {
     let pixels = (0..BOOK_HEIGHT).flat_map(|y| (0..BOOK_WIDTH).map(move |x| console_pixel(x, y)));
-    pixels.map(|(screen, x, y)| screens[screen][y * WIDTH + x]).collect()
+    pixels.map(|pixel| pixel.map_or(GAP_COLOR, |(screen, x, y)| screens[screen][y * WIDTH + x])).collect()
 }
 
 /// What the pen does if the mouse button is pressed at this place.
 fn pen(x : f32, y : f32) -> Pen {
     let inside = (0.0..BOOK_WIDTH as f32).contains(&x) && (0.0..BOOK_HEIGHT as f32).contains(&y);
-    let (screen, x, y) = inside.then(|| console_pixel(x as usize, y as usize))?;
+    let (screen, x, y) = inside.then(|| console_pixel(x as usize, y as usize))??;
     (screen == 1).then_some((x as u8, y as u8))
 }
 
@@ -145,13 +154,15 @@ mod tests {
     fn pen_matches_the_picture() {
         let screen = |n : u32| (0..(WIDTH * HEIGHT) as u32).map(|at| n << 16 | at).collect::<Vec<_>>();
         let picture = book(&[screen(0), screen(1)]);
-        for (x, y) in [(192, 0), (383, 255), (250, 100)] {
+        let right = PAGE_WIDTH + GAP;
+        for (x, y) in [(right, 0), (BOOK_WIDTH - 1, 255), (right + 58, 100)] {
             let (pen_x, pen_y) = pen(x as f32 + 0.5, y as f32 + 0.5).unwrap();
             assert_eq!(picture[y * BOOK_WIDTH + x], (1 << 16) + pen_y as u32 * 256 + pen_x as u32);
         }
         // The top left corner of the console is at the bottom left of a page
-        assert_eq!((pen(192.0, 255.0), picture[255 * BOOK_WIDTH]), (Some((0, 0)), 0));
-        assert_eq!([pen(191.9, 10.0), pen(-1.0, 10.0), pen(384.0, 10.0), pen(200.0, 256.0)], [None; 4]);
+        assert_eq!((pen(right as f32, 255.0), picture[255 * BOOK_WIDTH]), (Some((0, 0)), 0));
+        let outside = [(right as f32 - 0.1, 10.0), (-1.0, 10.0), (BOOK_WIDTH as f32, 10.0), (right as f32 + 8.0, 256.0)];
+        assert_eq!(outside.map(|(x, y)| pen(x, y)), [None; 4]);
     }
 
     /// The game waits for the speed of the console, and gets the input.
@@ -164,13 +175,14 @@ mod tests {
         let start = Instant::now();
         assert!((0..6).all(|_| output(&screens) == input));
         assert!(start.elapsed() >= 5 * FRAME_TIME);
-        assert_eq!(shared.lock().unwrap().picture[191..193], [1, 2]);
+        let picture = &shared.lock().unwrap().picture;
+        assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH + GAP]], [1, 2]);
     }
 
     /// The size fields of the file are right.
     #[test]
     fn bmp_size() {
         let file = bmp(&vec![0; BOOK_WIDTH * BOOK_HEIGHT]);
-        assert_eq!((file.len(), &file[2..6]), (54 + 384 * 256 * 4, &(file.len() as u32).to_le_bytes()[..]));
+        assert_eq!((file.len(), &file[2..6]), (54 + BOOK_WIDTH * BOOK_HEIGHT * 4, &(file.len() as u32).to_le_bytes()[..]));
     }
 }

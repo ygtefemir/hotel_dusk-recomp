@@ -15,6 +15,7 @@ pub mod report;
 pub mod settings;
 mod system;
 mod threads;
+mod timers;
 pub mod video;
 mod vram;
 

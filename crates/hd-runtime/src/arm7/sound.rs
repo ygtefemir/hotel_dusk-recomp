@@ -10,6 +10,7 @@ mod mixer;
 mod sequence;
 
 use crate::Memory;
+use crate::timers::CLOCKS_PER_LINE;
 use mixer::{Voice, mix};
 use sequence::Sequencer;
 
@@ -18,9 +19,8 @@ pub const CHANNEL : u32 = 7;
 /// The game has room for this many commands (0x020c6d6c).
 const MAX_COMMANDS : usize = 256;
 
-/// Bus clocks: a screen line (355 dots of 6 clocks), a step of the music
-/// (2728 times 64, set at 0x02387990) and a sample of the mixer.
-const CLOCKS_PER_LINE : u32 = 355 * 6;
+/// Bus clocks: a step of the music (2728 times 64, set at 0x02387990) and a
+/// sample of the mixer.
 const CLOCKS_PER_STEP : u32 = 2728 * 64;
 const CLOCKS_PER_SAMPLE : u32 = 1024;
 

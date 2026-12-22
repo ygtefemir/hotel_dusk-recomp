@@ -5,6 +5,7 @@ use crate::card::Card;
 use crate::geometry::Geometry;
 use crate::math;
 use crate::report::current_function;
+use crate::timers::{CLOCKS_PER_LINE, Timers};
 use std::collections::{BTreeSet, VecDeque};
 
 const BASE : u32 = 0x0400_0000;
@@ -16,6 +17,10 @@ const VCOUNT : u32 = BASE + 0x06;
 const DMA : u32 = BASE + 0xB0;
 const DMA_END : u32 = BASE + 0xE0;
 const DMA_ENABLE : u16 = 1 << 15; // in the upper half of the control register
+const TIMERS : u32 = BASE + 0x100;
+const TIMERS_END : u32 = BASE + 0x110;
+/// Interrupt of the first timer, the others follow.
+const TIMER_INTERRUPT : u32 = 3;
 /// Buttons, 0 while pressed. GBATEK, "GBA Keypad Input".
 const KEYINPUT : u32 = BASE + 0x130;
 pub const DISPCAPCNT : u32 = BASE + 0x64;
@@ -80,6 +85,7 @@ pub struct Io {
     last_received : u32,
     pub card : Card,
     pub geometry : Geometry,
+    timers : Timers,
     /// A DMA channel that was just switched on; its transfer needs all memory,
     /// so `Memory` runs it.
     pub dma_start : Option<u32>,
@@ -104,6 +110,7 @@ impl Default for Io {
             last_received : 0,
             card : Card::default(),
             geometry : Geometry::default(),
+            timers : Timers::default(),
             dma_start : None,
             references : Default::default(),
             seen : BTreeSet::new(),
@@ -163,6 +170,9 @@ impl Io {
             let word = self.geometry.read(addr - BASE);
             return word >> (addr % 4 * 8) & u32::MAX >> (32 - size * 8);
         }
+        if (TIMERS..TIMERS_END).contains(&addr) {
+            return self.timers.read(addr - TIMERS, size);
+        }
         let at = (addr - BASE) as usize;
         let bytes = self.registers.get(at..at + size as usize).unwrap_or(&[]);
         let value = bytes.iter().rev().fold(0, |value, &byte| value << 8 | byte as u32);
@@ -176,6 +186,7 @@ impl Io {
             IPCSYNC | IPCFIFOCNT => return self.write_ipc(addr, size, value),
             IPCFIFOSEND => return self.send(value),
             GXFIFO..GX_END => return self.write_geometry(addr, size, value),
+            TIMERS..TIMERS_END => return self.timers.write(addr - TIMERS, size, value),
             _ => {}
         }
         let channel = (DMA..DMA_END).contains(&addr).then(|| (addr - DMA) / 12);
@@ -456,6 +467,9 @@ impl Io {
         if matches && status & 0x20 != 0 {
             self.request_interrupt(2);
         }
+        for (n, _) in self.timers.advance(CLOCKS_PER_LINE).into_iter().enumerate().filter(|(_, asks)| *asks) {
+            self.request_interrupt(TIMER_INTERRUPT + n as u32);
+        }
         line as usize
     }
 
@@ -465,7 +479,7 @@ impl Io {
         let video = video || matches!(addr, 0x0400_0330..0x0400_03C0 | GXFIFO..GX_END);
         let known = video || matches!(
             addr & !3,
-            DISPSTAT | DMA..DMA_END | KEYINPUT | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | AUXSPICNT..0x0400_01B0 | IME | IE | IF
+            DISPSTAT | DMA..DMA_END | TIMERS..TIMERS_END | KEYINPUT | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | AUXSPICNT..0x0400_01B0 | IME | IE | IF
                 | DIVCNT..MATH_END | VRAMCNT..VRAMCNT_END | POWCNT1
         );
         if known || !self.verbose || !self.seen.insert((addr, write)) {
