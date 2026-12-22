@@ -1,8 +1,11 @@
 //! Stands in for the ARM7: its program is not run, only its side of the
 //! conversation with the ARM9 is played here.
 
+mod clock;
+mod sound;
+
 use crate::Memory;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// The game waits here until the ARM7 has set the bit of a channel, seen in
 /// the function at 0x020c77f4.
@@ -16,8 +19,11 @@ const FIRST_COUNT : u16 = 8;
 pub struct Arm7 {
     /// The number shown to the ARM9 during start-up, then 0. None before that.
     count : Option<u16>,
-    /// Messages that were already reported.
-    seen : BTreeSet<u32>,
+    /// Answers that did not fit into the queue yet.
+    answers : VecDeque<u32>,
+    sound : sound::Sound,
+    /// What was already reported.
+    seen : BTreeSet<String>,
 }
 
 /// Lets the ARM7 react to what happened since the last call.
@@ -25,7 +31,15 @@ pub fn run(mem : &mut Memory) {
     if mem.arm7.count != Some(0) {
         return start_up(mem);
     }
-    while let Some(message) = mem.io.take_message() {
+    loop {
+        // New requests have to wait until the game has room for the answers
+        while let Some(&answer) = mem.arm7.answers.front() {
+            if !mem.io.post_message(answer) {
+                return;
+            }
+            mem.arm7.answers.pop_front();
+        }
+        let Some(message) = mem.io.take_message() else { return };
         handle(mem, message);
     }
 }
@@ -48,10 +62,31 @@ fn start_up(mem : &mut Memory) {
 /// Bits 0-4 of a message are the channel, bit 5 marks an error and the rest is
 /// data, as the game builds it at 0x020c7740.
 fn handle(mem : &mut Memory, message : u32) {
-    if mem.io.verbose && mem.arm7.seen.insert(message) {
-        let (channel, error, data) = (message & 0x1F, message >> 5 & 1, message >> 6);
-        let error = if error == 1 { " (hata biti açık)" } else { "" };
-        eprintln!("arm7  kanal {channel:#04x} <- {data:#x}{error}  kare {}, cevap yok", mem.io.frame);
+    let (channel, error, data) = (message & 0x1F, message >> 5 & 1, message >> 6);
+    let answer = match (channel, error) {
+        (sound::CHANNEL, 0) => {
+            for command in sound::run_commands(mem, data) {
+                report(mem, format!("ses komutu {command:#04x}, çalınmıyor"));
+            }
+            return;
+        }
+        (clock::CHANNEL, 0) => clock::answer(mem, data, chrono::Local::now().naive_local()),
+        _ => None,
+    };
+    match answer {
+        Some(data) => mem.arm7.answers.push_back(data << 6 | channel),
+        None => {
+            let error = if error == 1 { " (hata biti açık)" } else { "" };
+            report(mem, format!("kanal {channel:#04x} <- {data:#x}{error}, cevap yok"));
+        }
+    }
+}
+
+/// Prints something about the ARM7 when it happens for the first time.
+fn report(mem : &mut Memory, text : String) {
+    if mem.io.verbose && !mem.arm7.seen.contains(&text) {
+        eprintln!("arm7  {text}  kare {}", mem.io.frame);
+        mem.arm7.seen.insert(text);
     }
 }
 
@@ -83,5 +118,30 @@ mod tests {
         let mut mem = Memory::default();
         (0..5).for_each(|_| run(&mut mem));
         assert_eq!(mem.read16(IPCSYNC) & 0xF, 8);
+    }
+
+    /// Sends `message` as the ARM9.
+    fn send(mem : &mut Memory, message : u32) {
+        mem.write32(0x0400_0188, message);
+    }
+
+    /// The clock is answered on its own channel. While the queue to the ARM9
+    /// is full the answer waits, and no request or answer gets lost.
+    #[test]
+    fn answers_wait_for_room() {
+        let mut mem = Memory::default();
+        mem.arm7.count = Some(0);
+        mem.write16(0x0400_0184, 0x8000);
+        (0..15).for_each(|n| assert!(mem.io.post_message(n)));
+        (0..3).for_each(|_| send(&mut mem, 0x1000 << 6 | clock::CHANNEL));
+        run(&mut mem);
+        assert_eq!(mem.arm7.answers.len(), 1);
+        let mut received = Vec::new();
+        for _ in 0..18 {
+            received.push(mem.read32(0x0410_0000));
+            run(&mut mem);
+        }
+        assert_eq!(received[..15], Vec::from_iter(0..15));
+        assert_eq!(received[15..], [0x1000 << 6 | clock::CHANNEL; 3]);
     }
 }

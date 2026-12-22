@@ -1,6 +1,7 @@
 use crate::arm7::Arm7;
 use crate::dma::{self, Position};
 use crate::io::Io;
+use crate::overlays::Overlays;
 use crate::threads::Threads;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -38,8 +39,8 @@ pub struct Memory {
     pub arm7 : Arm7,
     pub dma : [Position; 4],
     pub threads : Arc<Threads>,
-    /// Ids of the overlays whose code is in memory right now.
-    pub overlays : Vec<u32>,
+    /// The overlays whose code is in memory right now.
+    pub overlays : Overlays,
 }
 
 impl Default for Memory {
@@ -59,7 +60,7 @@ impl Default for Memory {
             arm7 : Arm7::default(),
             dma : Default::default(),
             threads : Arc::default(),
-            overlays : Vec::new(),
+            overlays : Overlays::new(),
         }
     }
 }

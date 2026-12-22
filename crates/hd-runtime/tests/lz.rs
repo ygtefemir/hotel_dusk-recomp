@@ -26,7 +26,7 @@ fn memory() -> Option<Memory> {
     };
     let mut mem = Memory::default();
     mem.load(OVERLAY, &overlay);
-    mem.overlays.push(0);
+    mem.overlays.insert(0, 0x01FF_A5A0..0x0200_0000);
     Some(mem)
 }
 

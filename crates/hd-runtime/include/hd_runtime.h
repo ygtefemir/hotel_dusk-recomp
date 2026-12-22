@@ -45,6 +45,9 @@ uint32_t *user_register(Cpu *cpu, uint32_t n);
 void save_context(Cpu *cpu, Memory *mem);
 void load_context(Cpu *cpu, Memory *mem);
 
+/* Called when the game starts an overlay, so that its functions are found. */
+void overlay_started(const Cpu *cpu, Memory *mem);
+
 /* System control coprocessor. */
 uint32_t cp15_read(Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2);
 void cp15_write(Cpu *cpu, Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t value);

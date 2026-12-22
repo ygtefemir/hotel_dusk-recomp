@@ -7,6 +7,7 @@ mod dispatch;
 mod dma;
 mod io;
 mod memory;
+mod overlays;
 pub mod report;
 mod system;
 mod threads;

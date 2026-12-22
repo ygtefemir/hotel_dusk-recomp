@@ -1,5 +1,6 @@
 //! Finds and calls translated functions by their address in the game.
 
+use crate::overlays::Overlays;
 use crate::{Cpu, Memory};
 
 /// Signature shared by all generated functions.
@@ -35,16 +36,16 @@ fn functions() -> &'static [Function] {
 }
 
 /// Overlays share addresses, so `loaded` decides which function is meant.
-fn find(functions : &[Function], loaded : &[u32], addr : u32) -> Result<GeneratedFn, String> {
+fn find(functions : &[Function], loaded : &Overlays, addr : u32) -> Result<GeneratedFn, String> {
     let first = functions.partition_point(|f| f.address < addr);
     let mut matches = functions[first..]
         .iter()
         .take_while(|f| f.address == addr)
-        .filter(|f| f.overlay < 0 || loaded.contains(&(f.overlay as u32)));
+        .filter(|f| f.overlay < 0 || loaded.contains_key(&(f.overlay as u32)));
     match (matches.next(), matches.next()) {
         (Some(only), None) => Ok(only.run),
         (Some(_), Some(_)) => Err(format!("{addr:#010x}: bu fonksiyon yüklü birden çok overlay'de var")),
-        (None, _) => Err(format!("{addr:#010x}: bu adreste çevrilmiş fonksiyon yok (yüklü overlay'ler: {loaded:?})")),
+        (None, _) => Err(format!("{addr:#010x}: bu adreste çevrilmiş fonksiyon yok (yüklü overlay'ler: {:?})", loaded.keys())),
     }
 }
 
@@ -129,7 +130,7 @@ mod tests {
         ];
         let result = |loaded : &[u32], addr| {
             let mut cpu = Cpu::default();
-            let run = find(&table, loaded, addr).ok()?;
+            let run = find(&table, &loaded.iter().map(|&id| (id, 0..0)).collect(), addr).ok()?;
             unsafe { run(&mut cpu, std::ptr::null_mut()) };
             Some(cpu.r[0])
         };

@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 hd-rom.workspace = true
+# The standard library does not know the local time
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
