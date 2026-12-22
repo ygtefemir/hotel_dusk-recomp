@@ -1,49 +1,40 @@
-//! Walks the whole call graph and reports what still blocks translation.
+//! Finds the functions of the game and reports what still blocks translation.
 
 use crate::emit::unsupported;
-use crate::function::{instr_size, literal_target, trace};
+use crate::function::{Function, Trace, instr_size, literal_target, trace};
 use crate::modules::{Module, lookup};
 use hd_arm::{Address, Cond, Index, Op, Reg, decode};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A missing feature and what it blocks.
-#[derive(Default)]
-struct Blocker {
-    functions: usize,
-    /// Functions that need nothing else.
-    only: usize,
-    uses: usize,
-    example: String,
+/// A function of the game and what is known about it.
+pub struct Found {
+    /// Index of the module that contains it.
+    pub module: usize,
+    /// Odd for Thumb code. Overlays share addresses, so only the module and
+    /// the address together identify a function.
+    pub addr: u32,
+    pub function: Function,
+    /// Address and description of everything that prevents its translation.
+    pub problems: Vec<(u32, String)>,
 }
 
 /// Follows every direct call, starting at `entry` in the first module and at
 /// every function whose address is stored somewhere.
-pub fn scan(modules: &[Module], entry: u32) {
-    // Overlays share addresses, so a function is a module and an address,
-    // which is odd for Thumb code
+pub fn find_functions(modules: &[Module], entry: u32) -> Vec<Found> {
     let mut seen = function_pointers(modules);
-    println!("{} fonksiyonun adresi kodda ya da veride geçiyor\n", seen.len());
     seen.insert((0, entry));
     let mut pending: Vec<_> = seen.iter().copied().collect();
-    let mut blockers: BTreeMap<String, Blocker> = BTreeMap::new();
-    let mut reached: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); modules.len()];
-    let mut count = vec![0; modules.len()];
-    let mut ready = 0;
+    let mut all = Vec::new();
 
     while let Some((index, addr)) = pending.pop() {
         let module = &modules[index];
-        let found = trace(&module.code, module.base, addr);
-        count[index] += 1;
-        // Counted in halfwords, the size of a Thumb instruction
-        reached[index].extend(found.function.keys().flat_map(|&at| (at..at + instr_size(addr)).step_by(2)));
-
-        let mut problems = found.problems;
-        for (&at, instr) in &found.function {
-            problems.extend(unsupported(&found.function, at).map(|reason| (at, reason)));
+        let Trace { function, mut problems } = trace(&module.code, module.base, addr);
+        for (&at, instr) in &function {
+            problems.extend(unsupported(&function, at).map(|reason| (at, reason)));
             let target = match instr.op {
                 Op::Branch { link: true, target } => target,
                 Op::BranchThumb { target } => target | 1,
-                Op::BranchReg { rm, .. } => match literal_target(&found.function, at, rm) {
+                Op::BranchReg { rm, .. } => match literal_target(&function, at, rm) {
                     Some(literal) => module.word(literal).unwrap_or(0),
                     None => continue, // only known at run time
                 },
@@ -61,30 +52,54 @@ pub fn scan(modules: &[Module], entry: u32) {
                 }
             }
         }
+        all.push(Found { module: index, addr, function, problems });
+    }
+    all.sort_by_key(|found| (found.module, found.addr));
+    all
+}
 
-        let reasons: BTreeSet<&String> = problems.iter().map(|(_, reason)| reason).collect();
-        ready += reasons.is_empty() as usize;
-        for &reason in &reasons {
-            let blocker = blockers.entry(reason.clone()).or_default();
+/// A missing feature and what it blocks.
+#[derive(Default)]
+struct Blocker {
+    functions: usize,
+    /// Functions that need nothing else.
+    only: usize,
+    uses: usize,
+    example: String,
+}
+
+/// Prints how much code was found and what still blocks translation.
+pub fn report(modules: &[Module], all: &[Found]) {
+    println!("modül    fonksiyon  ulaşılan bayt / boyut");
+    for functions in all.chunk_by(|a, b| a.module == b.module) {
+        let module = &modules[functions[0].module];
+        // Counted in halfwords, the size of a Thumb instruction
+        let reached: BTreeSet<u32> = functions
+            .iter()
+            .flat_map(|f| f.function.keys().flat_map(|&at| (at..at + instr_size(f.addr)).step_by(2)))
+            .collect();
+        let (count, bytes) = (functions.len(), reached.len() * 2);
+        println!("{:<8} {count:>9}  {bytes:#x} / {:#x}", label(module), module.code.len());
+    }
+    let ready = all.iter().filter(|f| f.problems.is_empty()).count();
+    println!("\n{} fonksiyon bulundu, {ready} tanesinin bütün komutları destekleniyor\n", all.len());
+
+    let mut blockers: BTreeMap<&str, Blocker> = BTreeMap::new();
+    for found in all {
+        let reasons: BTreeSet<&str> = found.problems.iter().map(|(_, reason)| reason.as_str()).collect();
+        for reason in &reasons {
+            let blocker = blockers.entry(reason).or_default();
             blocker.functions += 1;
             blocker.only += (reasons.len() == 1) as usize;
         }
-        for (at, reason) in problems {
+        for (at, reason) in &found.problems {
             let blocker = blockers.entry(reason).or_default();
             blocker.uses += 1;
             if blocker.example.is_empty() {
-                blocker.example = format!("{} {at:#010x}", label(module));
+                blocker.example = format!("{} {at:#010x}", label(&modules[found.module]));
             }
         }
     }
-
-    println!("modül    fonksiyon  ulaşılan bayt / boyut");
-    for (index, module) in modules.iter().enumerate().filter(|&(index, _)| count[index] > 0) {
-        let bytes = reached[index].len() * 2;
-        println!("{:<8} {:>9}  {bytes:#x} / {:#x}", label(module), count[index], module.code.len());
-    }
-    println!("\n{} fonksiyon bulundu, {ready} tanesinin bütün komutları destekleniyor\n", seen.len());
-
     let mut blockers: Vec<_> = blockers.into_iter().collect();
     blockers.sort_by_key(|(_, blocker)| std::cmp::Reverse(blocker.functions));
     println!("fonksiyon  tek engel   kez  eksik");

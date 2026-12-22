@@ -77,9 +77,20 @@ extern "C" fn bad_return(expected : u32, actual : u32) {
     panic!("call before {expected:#010x} returned to {actual:#010x}");
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn untranslated(addr : u32) {
+    panic!("{addr:#010x}: function is not translated; `hd-recomp --scan` lists what is missing");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `find` relies on the order of the generated table.
+    #[test]
+    fn generated_table_is_sorted() {
+        assert!(functions().windows(2).all(|f| (f[0].address, f[0].overlay) < (f[1].address, f[1].overlay)));
+    }
 
     unsafe extern "C" fn first(_ : *mut Cpu, _ : *mut Memory) {}
     unsafe extern "C" fn second(cpu : *mut Cpu, _ : *mut Memory) {

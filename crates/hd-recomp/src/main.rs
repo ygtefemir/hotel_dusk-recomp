@@ -16,7 +16,7 @@ const USAGE: &str = "kullanım:
   hd-recomp <rom.nds> <ad>                                dosya ara
   hd-recomp <rom.nds> --extract                           kodu çıkar
   hd-recomp <rom.nds> --scan                              fonksiyonları tara, eksikleri say
-  hd-recomp <rom.nds> --translate                         seçili fonksiyonları C'ye çevir
+  hd-recomp <rom.nds> --translate                         bütün fonksiyonları C'ye çevir
   hd-recomp <rom.nds> --disasm <adres> [sayı] [overlay]   komutları listele";
 
 fn main() -> ExitCode {
@@ -59,11 +59,11 @@ fn run(rom: &[u8], args: &[&str]) -> Result<(), String> {
         }
         ["--translate"] => {
             let modules = modules::load(rom, &header, &overlays, &files)?;
-            return translate::translate(&modules, Path::new("generated"));
+            return translate::translate(&modules, header.entry_address, Path::new("generated"));
         }
         ["--scan"] => {
             let modules = modules::load(rom, &header, &overlays, &files)?;
-            scan::scan(&modules, header.entry_address);
+            scan::report(&modules, &scan::find_functions(&modules, header.entry_address));
             return Ok(());
         }
         ["--disasm", addr, rest @ ..] if rest.len() <= 2 => {

@@ -26,6 +26,9 @@ void call_indirect(Cpu *cpu, Memory *mem, uint32_t addr);
 /* Stops the program: a call did not return to the instruction after it. */
 void bad_return(uint32_t expected, uint32_t actual);
 
+/* Stops the program: the function needs something hd-recomp cannot translate. */
+void untranslated(uint32_t addr);
+
 /* A translated function. Must match the struct in src/dispatch.rs. */
 typedef struct {
     int32_t overlay; /* -1 for code that is always loaded */

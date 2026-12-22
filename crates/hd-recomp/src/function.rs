@@ -6,18 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Instructions of a function by address.
 pub type Function = BTreeMap<u32, Instr>;
 
-/// Follows the control flow from `entry` until every path returns. Constants
-/// between the instructions are never reached, so they are never decoded.
-/// As in `bx`, an odd `entry` means Thumb code at the address below it.
-/// Fails at the first problem, so the result is always complete.
-pub fn discover(code: &[u8], base: u32, entry: u32) -> Result<Function, String> {
-    let found = trace(code, base, entry);
-    match found.problems.first() {
-        Some((addr, problem)) => Err(format!("{addr:#010x}: {problem}")),
-        None => Ok(found.function),
-    }
-}
-
 /// A function as far as it could be followed.
 pub struct Trace {
     pub function: Function,
@@ -25,7 +13,9 @@ pub struct Trace {
     pub problems: Vec<(u32, String)>,
 }
 
-/// Like `discover`, but notes problems and continues with the other paths.
+/// Follows the control flow from `entry` until every path returns. Constants
+/// between the instructions are never reached, so they are never decoded.
+/// As in `bx`, an odd `entry` means Thumb code at the address below it.
 pub fn trace(code: &[u8], base: u32, entry: u32) -> Trace {
     let mut found = Function::new();
     let mut problems = Vec::new();
@@ -197,6 +187,15 @@ mod tests {
 
     fn code(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// The complete function, or the first problem.
+    fn discover(code: &[u8], base: u32, entry: u32) -> Result<Function, String> {
+        let found = trace(code, base, entry);
+        match found.problems.first() {
+            Some((addr, problem)) => Err(format!("{addr:#010x}: {problem}")),
+            None => Ok(found.function),
+        }
     }
 
     /// Both sides of a conditional branch are followed; the constant between
