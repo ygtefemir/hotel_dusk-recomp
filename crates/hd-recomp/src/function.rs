@@ -78,12 +78,19 @@ pub struct JumpTable {
     pub index: Reg,
     first: u32,
     len: u32,
+    /// The index counts instructions; cases may be several of them apart.
+    stride: u32,
 }
 
 impl JumpTable {
-    /// Address of the instruction for every index, starting at 0.
+    /// Every index and the address of its instruction.
+    pub fn cases(&self) -> impl Iterator<Item = (u32, u32)> + use<> {
+        let (first, stride) = (self.first, self.stride);
+        (0..self.len).map(move |n| (n * stride, first + n * stride * 4))
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = u32> + use<> {
-        (self.first..).step_by(4).take(self.len as usize)
+        self.cases().map(|(_, entry)| entry)
     }
 }
 
@@ -94,6 +101,11 @@ impl JumpTable {
 /// addls pc, pc, rX, lsl #2    bgt default
 ///                             cmp rX, #0
 ///                             addge pc, pc, rX, lsl #2
+///
+/// cmp rY, #N                  mov rX, #N       (jump into an unrolled loop)
+/// bgt default                 suble rX, rX, #K (any number of times)
+/// subs rX, rY, #K             add rX, rX, rX, lsl #1
+/// addpl pc, pc, rX, lsl #2    add pc, pc, rX, lsl #2
 /// ```
 pub fn jump_table(function: &Function, addr: u32) -> Option<JumpTable> {
     const PC: Reg = Reg(15);
@@ -104,23 +116,71 @@ pub fn jump_table(function: &Function, addr: u32) -> Option<JumpTable> {
     let Operand::Reg(index, Shift::Imm(ShiftKind::Lsl, 2)) = operand else {
         return None;
     };
-    let (compare, limit) = match (instr.cond, compared_with(function, index, addr)?) {
-        (Cond::Ls, found) => found,
-        (Cond::Ge, (zero, 0)) => {
-            let skip = function.get(&(zero - 4))?;
-            if skip.cond != Cond::Gt || !matches!(skip.op, Op::Branch { link: false, .. }) {
-                return None;
+    // The limit when a `bgt` at `skip` leaves the code for larger values
+    let limit_at = |reg: Reg, skip: u32| {
+        let instr = function.get(&skip)?;
+        let leaves = instr.cond == Cond::Gt && matches!(instr.op, Op::Branch { link: false, .. });
+        if leaves { compared_with(function, reg, skip) } else { None }
+    };
+    let mut stride = 1;
+    let (start, limit) = match instr.cond {
+        Cond::Ls => compared_with(function, index, addr)?,
+        Cond::Ge => match compared_with(function, index, addr)? {
+            (zero, 0) => limit_at(index, zero - 4)?,
+            _ => return None,
+        },
+        Cond::Pl => match function.get(&(addr - 4))? {
+            Instr {
+                cond: Cond::Al,
+                op: Op::Alu { op: AluOp::Sub, set_flags: true, rd, rn, operand: Operand::Imm { value, .. } },
+            } if *rd == index => {
+                let (compare, limit) = limit_at(*rn, addr - 8)?;
+                (compare, limit.checked_sub(*value)?)
             }
-            compared_with(function, index, zero - 4)?
+            _ => return None,
+        },
+        Cond::Al => {
+            stride = 3;
+            tripled_maximum(function, index, addr - 4)?
         }
         _ => return None,
     };
     // Code that jumps in between would skip the limit
     let bypassed = function.values().any(|instr| {
-        matches!(instr.op, Op::Branch { link: false, target } if compare < target && target <= addr)
+        matches!(instr.op, Op::Branch { link: false, target } if start < target && target <= addr)
     });
     // PC reads as addr + 8. A huge limit means this is not a real switch
-    (!bypassed && limit < 0x1000).then_some(JumpTable { index, first: addr + 8, len: limit + 1 })
+    (!bypassed && limit < 0x1000).then_some(JumpTable { index, first: addr + 8, len: limit + 1, stride })
+}
+
+/// For `reg` tripled at `end`: where it got its first value, and that value.
+/// In between it only becomes smaller, but not negative.
+fn tripled_maximum(function: &Function, reg: Reg, end: u32) -> Option<(u32, u32)> {
+    let tripled = Operand::Reg(reg, Shift::Imm(ShiftKind::Lsl, 1));
+    match *function.get(&end)? {
+        Instr { cond: Cond::Al, op: Op::Alu { op: AluOp::Add, rd, rn, operand, .. } }
+            if rd == reg && rn == reg && operand == tripled => {}
+        _ => return None,
+    }
+    let mut addr = end;
+    let mut subtracted = 0;
+    loop {
+        addr = addr.checked_sub(4)?;
+        match *function.get(&addr)? {
+            Instr { cond: Cond::Al, op: Op::Alu { op: AluOp::Mov, rd, operand: Operand::Imm { value, .. }, .. } }
+                if rd == reg =>
+            {
+                return (subtracted <= value).then_some((addr, value));
+            }
+            Instr { op: Op::Alu { op: AluOp::Sub, rd, rn, operand: Operand::Imm { value, .. }, .. }, .. }
+                if rd == reg && rn == reg =>
+            {
+                subtracted += value;
+            }
+            Instr { op: Op::Alu { op, rd, .. }, .. } if op.is_compare() || (rd != reg && rd != Reg(15)) => {}
+            _ => return None,
+        }
+    }
 }
 
 /// Address and value of the `cmp reg, #value` whose flags and register are
@@ -252,6 +312,20 @@ mod tests {
         // cmp r0, #1; bgt default; cmp r0, #0; addge pc, pc, r0, lsl #2; ...
         let signed = [0xE350_0001, 0xCA00_0001, 0xE350_0000, 0xA08F_F100, RET, RET, RET];
         assert_eq!(table(&signed, 0x100C), Some(vec![0x1014, 0x1018]));
+
+        // cmp r1, #3; bgt default; subs r0, r1, #2; addpl pc, pc, r0, lsl #2; ...
+        let shifted = [0xE351_0003, 0xCA00_0001, 0xE251_0002, 0x508F_F100, RET, RET, RET];
+        assert_eq!(table(&shifted, 0x100C), Some(vec![0x1014, 0x1018]));
+        let mut unlimited = shifted;
+        unlimited[1] = 0xDA00_0001; // ble
+        assert_eq!(table(&unlimited, 0x100C), None);
+
+        // mov r2, #1; suble r2, r2, #1; add r2, r2, r2, lsl #1; add pc, pc, r2, lsl #2; ...
+        let mut unrolled = [RET; 9];
+        unrolled[..4].copy_from_slice(&[0xE3A0_2001, 0xD242_2001, 0xE082_2082, 0xE08F_F102]);
+        assert_eq!(table(&unrolled, 0x100C), Some(vec![0x1014, 0x1020]));
+        unrolled[1] = 0xD242_2002; // suble r2, r2, #2 could make it negative
+        assert_eq!(table(&unrolled, 0x100C), None);
 
         let mut changed = unsigned;
         changed[1] = 0xE3A0_0005; // mov r0, #5

@@ -91,8 +91,9 @@ fn body(
     callee: &impl Fn(u32) -> Option<String>,
 ) -> Result<String, String> {
     if let Some(table) = jump_table(function, addr) {
-        let cases = table.entries().enumerate().map(|(n, entry)| format!("case {n}: goto L_{entry:08x}; "));
-        return Ok(format!("switch ({}) {{ {}}}", read(table.index, addr + 8), cases.collect::<String>()));
+        let cases = table.cases().map(|(n, entry)| format!("case {n}: goto L_{entry:08x}; "));
+        let index = read(table.index, addr + 8);
+        return Ok(format!("switch ({index}) {{ {}default: bad_jump({addr:#x}u); }}", cases.collect::<String>()));
     }
     match *op {
         Op::Alu { op, set_flags, rd, rn, operand } => alu(addr, op, set_flags, rd, rn, operand),

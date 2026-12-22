@@ -94,6 +94,11 @@ extern "C" fn bad_return(expected : u32, actual : u32) {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn bad_jump(addr : u32) {
+    panic!("{addr:#010x} adresindeki jump table'da böyle bir sıra yok");
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn untranslated(addr : u32) {
     panic!("{addr:#010x}: bu fonksiyon çevrilmedi, eksikleri `hd-recomp --scan` listeler");
 }

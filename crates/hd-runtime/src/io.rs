@@ -1,6 +1,7 @@
 //! I/O registers. Only a few behave like hardware so far; the others just
 //! remember what was written, and their first use is reported.
 
+use crate::card::Card;
 use crate::report::current_function;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -9,15 +10,23 @@ const SIZE : usize = 0x2000;
 
 const DISPSTAT : u32 = BASE + 0x04;
 const VCOUNT : u32 = BASE + 0x06;
+/// Source, target and control of four channels, 12 bytes each.
+const DMA : u32 = BASE + 0xB0;
+const DMA_END : u32 = BASE + 0xE0;
+const DMA_ENABLE : u16 = 1 << 15; // in the upper half of the control register
 const IPCSYNC : u32 = BASE + 0x180;
 const IPCFIFOCNT : u32 = BASE + 0x184;
 const IPCFIFOSEND : u32 = BASE + 0x188;
+const AUXSPICNT : u32 = BASE + 0x1A0;
+const ROMCTRL : u32 = BASE + 0x1A4;
+const CARD_COMMAND : u32 = BASE + 0x1A8;
 const EXMEMCNT : u32 = BASE + 0x204;
 const IME : u32 = BASE + 0x208;
 const IE : u32 = BASE + 0x210;
 const IF : u32 = BASE + 0x214;
 
 const IPCFIFORECV : u32 = BASE + 0x10_0000;
+const CARD_DATA : u32 = BASE + 0x10_0010;
 
 const LINES : u16 = 263;
 const VBLANK_START : u16 = 192;
@@ -42,6 +51,10 @@ pub struct Io {
     to_arm9 : VecDeque<u32>,
     /// What the ARM9 reads again when `to_arm9` is empty.
     last_received : u32,
+    pub card : Card,
+    /// A DMA channel that was just switched on; its transfer needs all memory,
+    /// so `Memory` runs it.
+    pub dma_start : Option<u32>,
     /// Registers that were already reported, with whether it was a write.
     seen : BTreeSet<(u32, bool)>,
     /// Report the first use of unknown registers.
@@ -58,6 +71,8 @@ impl Default for Io {
             to_arm7 : VecDeque::new(),
             to_arm9 : VecDeque::new(),
             last_received : 0,
+            card : Card::default(),
+            dma_start : None,
             seen : BTreeSet::new(),
             verbose : false,
             frame : 0,
@@ -79,7 +94,11 @@ impl Io {
         self.registers[at..at + 2].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn request_interrupt(&mut self, bit : u32) {
+    fn get32(&self, addr : u32) -> u32 {
+        (self.get(addr + 2) as u32) << 16 | self.get(addr) as u32
+    }
+
+    pub fn request_interrupt(&mut self, bit : u32) {
         let at = IF + bit / 16 * 2;
         self.set(at, self.get(at) | 1 << (bit % 16));
     }
@@ -96,6 +115,11 @@ impl Io {
         if addr == IPCFIFORECV {
             return self.receive();
         }
+        if addr == CARD_DATA {
+            let word = self.card.next_word();
+            self.update_card(word.is_some());
+            return word.unwrap_or(0);
+        }
         let at = (addr - BASE) as usize;
         let bytes = self.registers.get(at..at + size as usize).unwrap_or(&[]);
         let value = bytes.iter().rev().fold(0, |value, &byte| value << 8 | byte as u32);
@@ -110,6 +134,8 @@ impl Io {
             IPCFIFOSEND => return self.send(value),
             _ => {}
         }
+        let channel = (DMA..DMA_END).contains(&addr).then(|| (addr - DMA) / 12);
+        let was_enabled = channel.is_some_and(|channel| self.dma_enabled(channel));
         for (at, byte) in (addr..).zip(value.to_le_bytes()).take(size as usize) {
             let Some(old) = self.registers.get_mut((at - BASE) as usize) else {
                 continue;
@@ -120,6 +146,51 @@ impl Io {
                 _ if at & !3 == IF => *old & !byte, // writing 1 acknowledges
                 _ => byte,
             };
+        }
+        self.dma_start = channel.filter(|&channel| !was_enabled && self.dma_enabled(channel));
+        if addr & !3 == ROMCTRL {
+            self.write_romctrl(addr % 4 + size == 4 && value >> (size * 8 - 1) == 1);
+        }
+    }
+
+    fn dma_enabled(&self, channel : u32) -> bool {
+        self.get(DMA + channel * 12 + 10) & DMA_ENABLE != 0
+    }
+
+    /// Source, target and control register of a DMA channel.
+    pub fn dma_registers(&self, channel : u32) -> [u32; 3] {
+        [0, 4, 8].map(|offset| self.get32(DMA + channel * 12 + offset))
+    }
+
+    /// A transfer is complete; `off` also switches the channel off.
+    pub fn dma_done(&mut self, channel : u32, off : bool) {
+        let control = DMA + channel * 12 + 10;
+        if off {
+            self.set(control, self.get(control) & !DMA_ENABLE);
+        }
+        if self.get(control) >> 14 & 1 == 1 {
+            self.request_interrupt(8 + channel);
+        }
+    }
+
+    /// ROMCTRL was written; `start` sends the command to the card.
+    fn write_romctrl(&mut self, start : bool) {
+        if start {
+            let command = std::array::from_fn(|n| self.registers[(CARD_COMMAND - BASE) as usize + n]);
+            self.card.command(command, self.get32(ROMCTRL) >> 24 & 7);
+        }
+        self.update_card(start);
+    }
+
+    /// Bit 31 of ROMCTRL shows a running transfer, bit 23 that a word can be
+    /// read. Here the card never lets the game wait for a word. `changed`
+    /// tells whether the transfer may have ended just now.
+    fn update_card(&mut self, changed : bool) {
+        let busy = self.card.has_data();
+        let status = if busy { 0x8080 } else { 0 };
+        self.set(ROMCTRL + 2, self.get(ROMCTRL + 2) & !0x8080 | status);
+        if changed && !busy && self.get(AUXSPICNT) >> 14 & 1 == 1 {
+            self.request_interrupt(19);
         }
     }
 
@@ -258,7 +329,10 @@ impl Io {
     }
 
     fn report(&mut self, addr : u32, size : u32, write : bool, value : u32) {
-        let known = matches!(addr & !3, DISPSTAT | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | IME | IE | IF);
+        let known = matches!(
+            addr & !3,
+            DISPSTAT | DMA..DMA_END | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | AUXSPICNT..0x0400_01B0 | IME | IE | IF
+        );
         if known || !self.verbose || !self.seen.insert((addr, write)) {
             return;
         }
@@ -343,6 +417,29 @@ mod tests {
         io.write(IPCFIFOCNT + 1, 1, 0x84);
         io.write(IPCFIFOCNT, 1, 0x04);
         assert_eq!(io.read(IPCFIFOCNT, 2), 0x8505);
+    }
+
+    /// A command makes its words available one by one; the last one ends the
+    /// transfer and requests an interrupt.
+    #[test]
+    fn card_transfer() {
+        let card = Card::new((0..0x10000u32).map(|n| (n >> 2) as u8).collect());
+        let mut io = Io { card, ..Io::default() };
+        io.write(AUXSPICNT + 1, 1, 0xC0);
+        io.write(CARD_COMMAND, 4, 0x0000_00B7); // address 0x00009004
+        io.write(CARD_COMMAND + 2, 2, 0x9000);
+        io.write(CARD_COMMAND + 4, 4, 0x04);
+        io.write(ROMCTRL, 4, 0xA100_0000);
+        let mut words = Vec::new();
+        while io.read(ROMCTRL, 4) >> 31 == 1 {
+            assert_eq!((io.read(ROMCTRL, 4) >> 23 & 1, io.read(IF, 4)), (1, 0));
+            words.push(io.read(CARD_DATA, 4));
+        }
+        assert_eq!((words.len(), words[0], words[127]), (128, 0x0101_0101, 0x8080_8080));
+        assert_eq!((io.read(ROMCTRL, 4), io.read(IF, 4)), (0x2100_0000, 1 << 19));
+        io.write(IF, 4, 1 << 19);
+        io.read(CARD_DATA, 4);
+        assert_eq!(io.read(IF, 4), 0);
     }
 
     /// The compare line has 9 bits, split over DISPSTAT.

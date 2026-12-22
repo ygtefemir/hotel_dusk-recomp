@@ -28,6 +28,9 @@ void call_indirect(Cpu *cpu, Memory *mem, uint32_t addr);
 /* Stops the program: a call did not return to the instruction after it. */
 void bad_return(uint32_t expected, uint32_t actual);
 
+/* Stops the program: a jump table has no case for the index. */
+void bad_jump(uint32_t addr);
+
 /* Called when the budget is used up: lets time pass in the hardware. */
 void tick(Cpu *cpu, Memory *mem);
 

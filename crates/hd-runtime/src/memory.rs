@@ -1,4 +1,5 @@
 use crate::arm7::Arm7;
+use crate::dma::{self, Position};
 use crate::io::Io;
 use crate::threads::Threads;
 use std::collections::BTreeMap;
@@ -35,6 +36,7 @@ pub struct Memory {
     vram : Vec<u8>,
     pub io : Io,
     pub arm7 : Arm7,
+    pub dma : [Position; 4],
     pub threads : Arc<Threads>,
     /// Ids of the overlays whose code is in memory right now.
     pub overlays : Vec<u32>,
@@ -55,6 +57,7 @@ impl Default for Memory {
             vram : vec![0; VRAM_SIZE],
             io : Io::default(),
             arm7 : Arm7::default(),
+            dma : Default::default(),
             threads : Arc::default(),
             overlays : Vec::new(),
         }
@@ -108,7 +111,7 @@ impl Memory {
 
     pub fn write8(&mut self, addr : u32, value : u8) {
         match addr >> 24 {
-            4 => self.io.write(addr, 1, value as u32),
+            4 => self.write_io(addr, 1, value as u32),
             8..=10 => {} // nothing in the GBA slot
             _ => *self.at(addr) = [value],
         }
@@ -116,7 +119,7 @@ impl Memory {
 
     pub fn write16(&mut self, addr : u32, value : u16) {
         match addr >> 24 {
-            4 => self.io.write(addr, 2, value as u32),
+            4 => self.write_io(addr, 2, value as u32),
             8..=10 => {}
             _ => *self.at(addr) = value.to_le_bytes(),
         }
@@ -124,9 +127,19 @@ impl Memory {
 
     pub fn write32(&mut self, addr : u32, value : u32) {
         match addr >> 24 {
-            4 => self.io.write(addr, 4, value),
+            4 => self.write_io(addr, 4, value),
             8..=10 => {}
             _ => *self.at(addr) = value.to_le_bytes(),
+        }
+    }
+
+    fn write_io(&mut self, addr : u32, size : u32, value : u32) {
+        self.io.write(addr, size, value);
+        if let Some(channel) = self.io.dma_start.take() {
+            dma::start(self, channel);
+        }
+        if self.io.card.has_data() {
+            dma::card_ready(self);
         }
     }
 
