@@ -1,6 +1,7 @@
-//! Decoder for the ARM instruction set of the DS main CPU (ARMv5TE).
+//! Decoder for the instructions of the DS main CPU (ARMv5TE).
 //!
-//! `decode` turns a 32-bit word into an `Instr`. It only describes the
+//! `decode` turns a 32-bit ARM word into an `Instr`, `decode_thumb` does the
+//! same for a 16-bit Thumb instruction. An `Instr` only describes the
 //! instruction; what it does to registers and memory is up to the caller.
 //! Encodings: GBATEK, "ARM Binary Opcode Format".
 
@@ -8,8 +9,10 @@ mod decode;
 mod display;
 #[cfg(test)]
 mod tests;
+mod thumb;
 
 pub use decode::decode;
+pub use thumb::decode_thumb;
 
 /// Register number, 0-15. R13 = SP, R14 = LR, R15 = PC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,7 +12,7 @@ const PC: Reg = Reg(15);
 const LR: Reg = Reg(14);
 const SP: Reg = Reg(13);
 
-/// Emits `function`, which starts at `entry`, as a C function called `name`.
+/// Emits `function`, which starts at `entry` (odd for Thumb), as a C function called `name`.
 /// `callee` gives the C name of the function at an address. If it has none,
 /// the function is looked up by address when the call is made.
 pub fn emit(
@@ -32,6 +32,7 @@ pub fn emit(
 
     let mut out = format!("void {name}(Cpu *cpu, Memory *mem) {{\n");
     let _ = writeln!(out, "    (void)mem;");
+    let entry = entry & !1;
     // Code is laid out by address, and a loop may lie before the entry
     if function.keys().next() != Some(&entry) {
         targets.insert(entry);
@@ -106,14 +107,8 @@ fn body(
         | Op::MulWordHalf { .. }
         | Op::MulHalfLong { .. } => multiply(op),
         Op::Branch { link: false, target } => Ok(format!("goto L_{target:08x};")),
-        Op::Branch { link: true, target } => {
-            let call = match callee(target) {
-                Some(name) => format!("{name}(cpu, mem);"),
-                None => format!("call_indirect(cpu, mem, {target:#x}u);"),
-            };
-            let next = addr + 4;
-            Ok(format!("cpu->r[14] = {next:#x}u; {call} check_return(cpu, {next:#x}u);"))
-        }
+        Op::Branch { link: true, target } => Ok(call(addr, target, callee)),
+        Op::BranchThumb { target } => Ok(call(addr, target | 1, callee)),
         Op::BranchReg { rm: PC, .. } => Err("bx pc henüz desteklenmiyor".to_string()),
         Op::BranchReg { link: false, rm: LR } => Ok(RETURN.to_string()),
         Op::BranchReg { link: true, rm } => {
@@ -133,6 +128,16 @@ fn body(
     }
 }
 
+/// A call from ARM code to a fixed address, odd for a Thumb function.
+fn call(addr: u32, target: u32, callee: &impl Fn(u32) -> Option<String>) -> String {
+    let call = match callee(target) {
+        Some(name) => format!("{name}(cpu, mem);"),
+        None => format!("call_indirect(cpu, mem, {target:#x}u);"),
+    };
+    let next = addr + 4;
+    format!("cpu->r[14] = {next:#x}u; {call} check_return(cpu, {next:#x}u);")
+}
+
 /// Whether the code right before the jump at `addr` gives LR a new value, so
 /// that the target will not return to the caller of this function.
 fn replaces_lr(function: &Function, addr: u32) -> bool {
@@ -150,7 +155,6 @@ fn family(op: &Op) -> &'static str {
         Op::Saturating { .. } => "doygun toplama",
         Op::Clz { .. } => "clz",
         Op::Swap { .. } => "swp",
-        Op::BranchThumb { .. } => "Thumb çağrısı",
         Op::Mrs { .. } | Op::Msr { .. } => "durum register'ı (mrs/msr)",
         Op::Coproc { .. } => "coprocessor (mcr/mrc)",
         Op::Preload { .. } => "pld",

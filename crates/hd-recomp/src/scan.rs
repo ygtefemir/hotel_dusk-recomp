@@ -1,7 +1,7 @@
 //! Walks the whole call graph and reports what still blocks translation.
 
 use crate::emit::unsupported;
-use crate::function::{literal_target, trace};
+use crate::function::{instr_size, literal_target, trace};
 use crate::modules::{Module, lookup};
 use hd_arm::{Address, Cond, Index, Op, Reg, decode};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,8 @@ struct Blocker {
 /// Follows every direct call, starting at `entry` in the first module and at
 /// every function whose address is stored somewhere.
 pub fn scan(modules: &[Module], entry: u32) {
-    // Overlays share addresses, so a function is a module and an address
+    // Overlays share addresses, so a function is a module and an address,
+    // which is odd for Thumb code
     let mut seen = function_pointers(modules);
     println!("{} fonksiyonun adresi kodda ya da veride geçiyor\n", seen.len());
     seen.insert((0, entry));
@@ -33,25 +34,23 @@ pub fn scan(modules: &[Module], entry: u32) {
         let module = &modules[index];
         let found = trace(&module.code, module.base, addr);
         count[index] += 1;
-        reached[index].extend(found.function.keys());
+        // Counted in halfwords, the size of a Thumb instruction
+        reached[index].extend(found.function.keys().flat_map(|&at| (at..at + instr_size(addr)).step_by(2)));
 
         let mut problems = found.problems;
         for (&at, instr) in &found.function {
             problems.extend(unsupported(&found.function, at).map(|reason| (at, reason)));
             let target = match instr.op {
                 Op::Branch { link: true, target } => target,
+                Op::BranchThumb { target } => target | 1,
                 Op::BranchReg { rm, .. } => match literal_target(&found.function, at, rm) {
                     Some(literal) => module.word(literal).unwrap_or(0),
                     None => continue, // only known at run time
                 },
                 _ => continue,
             };
-            if target % 4 != 0 {
-                problems.push((at, "Thumb çağrısı henüz desteklenmiyor".to_string()));
-                continue;
-            }
             let callees = lookup(modules, index, target);
-            if callees.is_empty() {
+            if callees.is_empty() || target & 3 == 2 {
                 problems.push((at, "kod olmayan adrese çağrı".to_string()));
             }
             for &callee in &callees {
@@ -81,7 +80,7 @@ pub fn scan(modules: &[Module], entry: u32) {
 
     println!("modül    fonksiyon  ulaşılan bayt / boyut");
     for (index, module) in modules.iter().enumerate().filter(|&(index, _)| count[index] > 0) {
-        let bytes = reached[index].len() * 4;
+        let bytes = reached[index].len() * 2;
         println!("{:<8} {:>9}  {bytes:#x} / {:#x}", label(module), count[index], module.code.len());
     }
     println!("\n{} fonksiyon bulundu, {ready} tanesinin bütün komutları destekleniyor\n", seen.len());

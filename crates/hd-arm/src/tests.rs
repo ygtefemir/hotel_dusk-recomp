@@ -1,4 +1,4 @@
-use crate::decode;
+use crate::{decode, decode_thumb};
 
 const ADDR : u32 = 0x0200_0000;
 
@@ -83,5 +83,33 @@ fn rejects_words_that_are_not_armv5te_instructions() {
     ];
     for word in cases {
         assert_eq!(text(word), "-", "{word:#010x}");
+    }
+}
+
+#[test]
+fn decodes_thumb_formats_used_by_the_game() {
+    let cases = [
+        (0x031B, "movs r3, r3, lsl #12"),
+        (0x0808, "movs r0, r1, lsr #32"),
+        (0x1D00, "adds r0, r0, #0x4"),
+        (0x1A53, "subs r3, r2, r1"),
+        (0x2301, "movs r3, #0x1"),
+        (0x3008, "adds r0, r0, #0x8"),
+        (0x4249, "rsbs r1, r1, #0x0"),
+        (0x4770, "bx lr"),
+        (0x6142, "str r2, [r0, #0x14]"),
+        (0xC006, "stmia r0!, {r1, r2}"),
+        (0xC901, "ldmia r1!, {r0}"),
+        (0xC902, "ldmia r1, {r1}"),
+        (0xDF0B, "svc #0xb"),
+        // Known to Thumb, but not to this decoder
+        (0x4351, "-"),
+        (0xC000, "-"),
+        (0xD0FE, "-"),
+        (0xF000, "-"),
+    ];
+    for (half, expected) in cases {
+        let actual = decode_thumb(half).map_or("-".to_string(), |i| i.to_string());
+        assert_eq!(actual, expected, "{half:#06x}");
     }
 }

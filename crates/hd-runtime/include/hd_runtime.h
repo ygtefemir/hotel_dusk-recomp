@@ -29,7 +29,7 @@ void bad_return(uint32_t expected, uint32_t actual);
 /* A translated function. Must match the struct in src/dispatch.rs. */
 typedef struct {
     int32_t overlay; /* -1 for code that is always loaded */
-    uint32_t address;
+    uint32_t address; /* odd for Thumb functions */
     void (*run)(Cpu *cpu, Memory *mem);
 } Function;
 

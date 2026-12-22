@@ -10,6 +10,7 @@ type GeneratedFn = unsafe extern "C" fn(*mut Cpu, *mut Memory);
 struct Function {
     /// -1 for code that is always loaded.
     overlay : i32,
+    /// Odd for Thumb functions, like the target of `BX`.
     address : u32,
     run : GeneratedFn,
 }
@@ -35,9 +36,6 @@ fn functions() -> &'static [Function] {
 
 /// Overlays share addresses, so `loaded` decides which function is meant.
 fn find(functions : &[Function], loaded : &[u32], addr : u32) -> Result<GeneratedFn, String> {
-    if addr % 4 != 0 {
-        return Err(format!("{addr:#010x}: Thumb code is not supported yet"));
-    }
     let first = functions.partition_point(|f| f.address < addr);
     let mut matches = functions[first..]
         .iter()

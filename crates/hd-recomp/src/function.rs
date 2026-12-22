@@ -8,6 +8,7 @@ pub type Function = BTreeMap<u32, Instr>;
 
 /// Follows the control flow from `entry` until every path returns. Constants
 /// between the instructions are never reached, so they are never decoded.
+/// As in `bx`, an odd `entry` means Thumb code at the address below it.
 /// Fails at the first problem, so the result is always complete.
 pub fn discover(code: &[u8], base: u32, entry: u32) -> Result<Function, String> {
     let found = trace(code, base, entry);
@@ -28,7 +29,8 @@ pub struct Trace {
 pub fn trace(code: &[u8], base: u32, entry: u32) -> Trace {
     let mut found = Function::new();
     let mut problems = Vec::new();
-    let mut pending = vec![entry];
+    let thumb = entry & 1 == 1;
+    let mut pending = vec![entry & !1];
     let mut tables = BTreeSet::new();
 
     loop {
@@ -49,12 +51,17 @@ pub fn trace(code: &[u8], base: u32, entry: u32) -> Trace {
         if found.contains_key(&addr) {
             continue;
         }
-        let word = addr.checked_sub(base).and_then(|start| code.get(start as usize..)?.first_chunk());
-        let Some(word) = word else {
+        let bytes = addr.checked_sub(base).and_then(|start| code.get(start as usize..)).unwrap_or(&[]);
+        let instr = if thumb {
+            bytes.first_chunk().map(|half| decode_thumb(u16::from_le_bytes(*half)))
+        } else {
+            bytes.first_chunk().map(|word| decode(addr, u32::from_le_bytes(*word)))
+        };
+        let Some(instr) = instr else {
             problems.push((addr, "akış kodun dışına çıkıyor".to_string()));
             continue;
         };
-        let Some(instr) = decode(addr, u32::from_le_bytes(*word)) else {
+        let Some(instr) = instr else {
             problems.push((addr, "tanınmayan komut".to_string()));
             continue;
         };
@@ -63,11 +70,16 @@ pub fn trace(code: &[u8], base: u32, entry: u32) -> Trace {
             pending.push(target);
         }
         if instr.cond != Cond::Al || !ends_flow(&instr.op) {
-            pending.push(addr + 4);
+            pending.push(addr + instr_size(entry));
         }
         found.insert(addr, instr);
     }
     Trace { function: found, problems }
+}
+
+/// Bytes per instruction in the function at `entry`.
+pub fn instr_size(entry: u32) -> u32 {
+    if entry & 1 == 1 { 2 } else { 4 }
 }
 
 /// Compiled `switch`: `add pc, pc, index, lsl #2` jumps to one of the
@@ -266,6 +278,22 @@ mod tests {
         let jump = c(&[0xE12F_FF13]).unwrap(); // bx r3
         assert!(jump.contains("{ call_indirect(cpu, mem, cpu->r[3]); return; }"), "{jump}");
         assert!(c(&[0xE1A0_E00F, 0xE12F_FF13]).is_err()); // mov lr, pc; bx r3
+    }
+
+    /// An odd entry is Thumb code, and calls to it use the odd address.
+    #[test]
+    fn follows_thumb_code() {
+        let code = code(&[
+            0x4770_2001, // movs r0, #1; bx lr
+            0xFAFF_FFFD, // blx 0x1000
+            0xE12F_FF1E, // bx lr
+        ]);
+        let thumb = discover(&code, BASE, BASE + 1).unwrap();
+        assert_eq!(thumb.into_keys().collect::<Vec<_>>(), [0x1000, 0x1002]);
+
+        let caller = discover(&code, BASE, BASE + 4).unwrap();
+        let c = emit("f", BASE + 4, &caller, |target| (target == BASE + 1).then(|| "g".to_string())).unwrap();
+        assert!(c.contains("cpu->r[14] = 0x1008u; g(cpu, mem);"), "{c}");
     }
 
     /// Unknown words, leaving the code and unsupported instructions are errors
