@@ -4,6 +4,7 @@
 mod clock;
 pub mod save;
 mod sound;
+mod touch;
 
 use crate::Memory;
 use std::collections::{BTreeSet, VecDeque};
@@ -58,6 +59,7 @@ fn start_up(mem : &mut Memory) {
     mem.io.sync_to_arm9(count);
     if count == 0 {
         mem.write32(LISTENING, u32::MAX);
+        touch::release_buttons(mem);
     }
 }
 
@@ -85,6 +87,7 @@ fn handle(mem : &mut Memory, message : u32) {
             Reply::Nothing
         }
         (clock::CHANNEL, 0) => clock::answer(mem, data, chrono::Local::now().naive_local()),
+        (touch::CHANNEL, 0) => touch::answer(mem, data),
         (save::CHANNEL, 1) => save::answer(mem, data),
         _ => Reply::Unknown,
     };

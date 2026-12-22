@@ -1,6 +1,6 @@
 //! Starts the game from its entry point and reports how far it gets.
 
-use hd_runtime::{Card, Cpu, Memory, Save, call, report};
+use hd_runtime::{Card, Cpu, Memory, Save, call, report, settings};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -44,6 +44,7 @@ fn boot(rom : Vec<u8>, save : Save, frames : u32) -> Result<(), String> {
     mem.load(header.ram_address, arm9);
     mem.load(0x027F_FE00, rom.get(..HEADER_SIZE).ok_or("dosya header için çok kısa")?);
     mem.write16(0x027F_FC40, 1); // started from a cartridge
+    settings::write(&mut mem);
     mem.io.card = Card::new(rom);
     mem.arm7.save = save;
     // The game compares this with what the card answers later

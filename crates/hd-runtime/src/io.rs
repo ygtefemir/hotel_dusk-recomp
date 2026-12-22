@@ -2,6 +2,7 @@
 //! remember what was written, and their first use is reported.
 
 use crate::card::Card;
+use crate::math;
 use crate::report::current_function;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -14,6 +15,8 @@ const VCOUNT : u32 = BASE + 0x06;
 const DMA : u32 = BASE + 0xB0;
 const DMA_END : u32 = BASE + 0xE0;
 const DMA_ENABLE : u16 = 1 << 15; // in the upper half of the control register
+/// Buttons, 0 while pressed. GBATEK, "GBA Keypad Input".
+const KEYINPUT : u32 = BASE + 0x130;
 const IPCSYNC : u32 = BASE + 0x180;
 const IPCFIFOCNT : u32 = BASE + 0x184;
 const IPCFIFOSEND : u32 = BASE + 0x188;
@@ -24,6 +27,17 @@ const EXMEMCNT : u32 = BASE + 0x204;
 const IME : u32 = BASE + 0x208;
 const IE : u32 = BASE + 0x210;
 const IF : u32 = BASE + 0x214;
+
+// Control, inputs (64 bits each) and results of the unit in math.rs
+const DIVCNT : u32 = BASE + 0x280;
+const DIV_NUMER : u32 = BASE + 0x290;
+const DIV_DENOM : u32 = BASE + 0x298;
+const DIV_RESULT : u32 = BASE + 0x2A0;
+const DIVREM_RESULT : u32 = BASE + 0x2A8;
+const SQRTCNT : u32 = BASE + 0x2B0;
+const SQRT_RESULT : u32 = BASE + 0x2B4;
+const SQRT_PARAM : u32 = BASE + 0x2B8;
+const MATH_END : u32 = BASE + 0x2C0;
 
 const IPCFIFORECV : u32 = BASE + 0x10_0000;
 const CARD_DATA : u32 = BASE + 0x10_0010;
@@ -78,6 +92,7 @@ impl Default for Io {
             frame : 0,
             frame_limit : None,
         };
+        io.set(KEYINPUT, 0x3FF);
         io.update_fifo(|_| {});
         io
     }
@@ -96,6 +111,11 @@ impl Io {
 
     fn get32(&self, addr : u32) -> u32 {
         (self.get(addr + 2) as u32) << 16 | self.get(addr) as u32
+    }
+
+    fn set32(&mut self, addr : u32, value : u32) {
+        self.set(addr, value as u16);
+        self.set(addr + 2, (value >> 16) as u16);
     }
 
     pub fn request_interrupt(&mut self, bit : u32) {
@@ -141,16 +161,35 @@ impl Io {
                 continue;
             };
             *old = match at & !1 {
-                VCOUNT => *old,
+                VCOUNT | KEYINPUT => *old,
                 DISPSTAT if at == DISPSTAT => *old & 7 | byte & !7, // status bits
                 _ if at & !3 == IF => *old & !byte, // writing 1 acknowledges
                 _ => byte,
             };
         }
+        if (DIVCNT..MATH_END).contains(&addr) {
+            self.calculate();
+        }
         self.dma_start = channel.filter(|&channel| !was_enabled && self.dma_enabled(channel));
         if addr & !3 == ROMCTRL {
             self.write_romctrl(addr % 4 + size == 4 && value >> (size * 8 - 1) == 1);
         }
+    }
+
+    /// Results are there at once, so the busy bits are never set.
+    fn calculate(&mut self) {
+        let get64 = |addr| (self.get32(addr + 4) as u64) << 32 | self.get32(addr) as u64;
+        let (numerator, denominator, square) = (get64(DIV_NUMER), get64(DIV_DENOM), get64(SQRT_PARAM));
+        let (mode, wide_root) = (self.get(DIVCNT) & 3, self.get(SQRTCNT) & 1);
+        let (quotient, remainder) = math::divide(mode, numerator as i64, denominator as i64);
+        let root = if wide_root == 1 { square } else { square & 0xFFFF_FFFF }.isqrt();
+        for (addr, value) in [(DIV_RESULT, quotient as u64), (DIVREM_RESULT, remainder as u64)] {
+            self.set32(addr, value as u32);
+            self.set32(addr + 4, (value >> 32) as u32);
+        }
+        self.set32(SQRT_RESULT, root as u32);
+        self.set(DIVCNT, mode | ((denominator == 0) as u16) << 14);
+        self.set(SQRTCNT, wide_root);
     }
 
     fn dma_enabled(&self, channel : u32) -> bool {
@@ -331,7 +370,8 @@ impl Io {
     fn report(&mut self, addr : u32, size : u32, write : bool, value : u32) {
         let known = matches!(
             addr & !3,
-            DISPSTAT | DMA..DMA_END | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | AUXSPICNT..0x0400_01B0 | IME | IE | IF
+            DISPSTAT | DMA..DMA_END | KEYINPUT | IPCSYNC | IPCFIFOCNT | IPCFIFOSEND | AUXSPICNT..0x0400_01B0 | IME | IE | IF
+                | DIVCNT..MATH_END
         );
         if known || !self.verbose || !self.seen.insert((addr, write)) {
             return;
@@ -385,6 +425,24 @@ mod tests {
         assert_eq!(io.read(IPCFIFOCNT, 2), 0x8201);
         assert!((0..16).all(|n| io.read(IPCFIFORECV, 4) == n));
         assert_eq!((io.read(IPCFIFORECV, 4), io.read(IPCFIFOCNT, 2)), (15, 0xC101));
+    }
+
+    /// Every write to the inputs gives new results, and only 32 bits of the
+    /// number count for the root unless the 64-bit mode is on.
+    #[test]
+    fn math_registers() {
+        let mut io = Io::default();
+        assert_eq!(io.read(KEYINPUT, 2), 0x3FF);
+        io.write(DIV_NUMER, 4, -100i32 as u32);
+        assert_eq!(io.read(DIVCNT, 2), 0x4000); // division by zero
+        io.write(DIV_DENOM, 4, 7);
+        assert_eq!([DIVCNT, DIV_RESULT, DIV_RESULT + 4, DIVREM_RESULT].map(|addr| io.read(addr, 4) as i32), [0, -14, -1, -2]);
+
+        io.write(SQRT_PARAM, 4, 99);
+        io.write(SQRT_PARAM + 4, 4, 1);
+        assert_eq!(io.read(SQRT_RESULT, 4), 9);
+        io.write(SQRTCNT, 2, 1);
+        assert_eq!(io.read(SQRT_RESULT, 4), 65536);
     }
 
     /// An acknowledged queue interrupt comes back only after its condition was
