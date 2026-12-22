@@ -27,7 +27,7 @@ pub fn extract(
 }
 
 /// The overlay as it appears in RAM; its size must match the overlay table.
-fn overlay_code(rom: &[u8], overlay: &Overlay, files: &[Range<usize>]) -> Result<Vec<u8>, String> {
+pub fn overlay_code(rom: &[u8], overlay: &Overlay, files: &[Range<usize>]) -> Result<Vec<u8>, String> {
     let id = overlay.id;
     let stored = files
         .get(overlay.file_id as usize)
@@ -47,7 +47,7 @@ fn overlay_code(rom: &[u8], overlay: &Overlay, files: &[Range<usize>]) -> Result
     Ok(code)
 }
 
-fn arm9_code(rom: &[u8], header: &Header) -> Result<Vec<u8>, String> {
+pub fn arm9_code(rom: &[u8], header: &Header) -> Result<Vec<u8>, String> {
     let stored = hd_rom::arm9(rom, header).ok_or("ARM9 ROM'un dışına taşıyor")?;
     let end = hd_rom::arm9_compressed_end(rom, header)
         .ok_or("ARM9: bilgi bloğu yok, sıkıştırma durumu bilinmiyor")?;

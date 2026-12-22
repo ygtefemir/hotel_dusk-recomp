@@ -1,3 +1,4 @@
+mod disasm;
 mod extract;
 
 use hd_rom::{Header, Overlay};
@@ -5,13 +6,20 @@ use std::ops::Range;
 use std::path::Path;
 use std::process::ExitCode;
 
+const USAGE: &str = "kullanım:
+  hd-recomp <rom.nds>                                     özet
+  hd-recomp <rom.nds> <ad>                                dosya ara
+  hd-recomp <rom.nds> --extract                           kodu çıkar
+  hd-recomp <rom.nds> --disasm <adres> [sayı] [overlay]   komutları listele";
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("kullanım: hd-recomp <rom.nds> [aranan dosya adı | --extract]");
+        eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
-    let query = args.next().map(|q| q.to_string_lossy().into_owned());
+    let args: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     let rom = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -21,7 +29,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(&rom, query.as_deref()) {
+    match run(&rom, &args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -30,24 +38,38 @@ fn main() -> ExitCode {
     }
 }
 
-/// `--extract` writes the decompressed code, any other query lists matching
-/// files, and no query prints the ROM summary.
-fn run(rom: &[u8], query: Option<&str>) -> Result<(), String> {
+/// Runs the command described in `USAGE`; `args` is everything after the ROM.
+fn run(rom: &[u8], args: &[&str]) -> Result<(), String> {
     let header = hd_rom::init(rom).ok_or("dosya header için çok kısa")?;
     let files = hd_rom::files(rom, &header).ok_or("FAT okunamadı")?;
     let names = hd_rom::file_names(rom, &header).ok_or("FNT okunamadı")?;
 
     let overlays = hd_rom::overlays(rom, &header).ok_or("overlay tablosu okunamadı")?;
 
-    match query {
-        Some("--extract") => {
+    match args {
+        ["--extract"] => {
             return extract::extract(rom, &header, &overlays, &files, Path::new("extracted"));
         }
-        Some(query) => {
+        ["--disasm", addr, rest @ ..] if rest.len() <= 2 => {
+            let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16)
+                .map_err(|_| format!("geçersiz adres: {addr}"))?;
+            let number = |text: &&str| text.parse().map_err(|_| format!("geçersiz sayı: {text}"));
+            let count = rest.first().map(number).transpose()?.unwrap_or(16);
+            let (code, base) = match rest.get(1).map(number).transpose()? {
+                Some(id) => {
+                    let overlay = overlays.get(id).ok_or_else(|| format!("overlay {id} yok"))?;
+                    (extract::overlay_code(rom, overlay, &files)?, overlay.ram_address)
+                }
+                None => (extract::arm9_code(rom, &header)?, header.ram_address),
+            };
+            return disasm::disasm(&code, base, addr, count);
+        }
+        [query] if !query.starts_with("--") => {
             print_matches(&files, &names, query);
             return Ok(());
         }
-        None => {}
+        [] => {}
+        _ => return Err(USAGE.to_string()),
     }
 
     print_header(&header);
