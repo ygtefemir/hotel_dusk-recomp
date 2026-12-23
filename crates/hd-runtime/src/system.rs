@@ -129,6 +129,7 @@ unsafe extern "C" fn bios_call(cpu : *mut Cpu, mem : *mut Memory, number : u32) 
     match number {
         0x03 => wait_by_loop(cpu),
         0x0B => cpu_set(mem, cpu.r[0], cpu.r[1], cpu.r[2]),
+        0x0E => cpu.r[0] = crc16(cpu.r[0], (0..cpu.r[2]).map(|n| mem.read8(cpu.r[1] + n))),
         _ => panic!("BIOS çağrısı {number:#04x} henüz yok"),
     }
 }
@@ -158,9 +159,26 @@ fn cpu_set(mem : &mut Memory, source : u32, target : u32, mode : u32) {
     }
 }
 
+/// The checksum that the game keeps with each saved game.
+fn crc16(start : u32, bytes : impl Iterator<Item = u8>) -> u32 {
+    bytes.fold(start & 0xFFFF, |crc, byte| {
+        (0..8).fold(crc ^ byte as u32, |crc, _| if crc & 1 == 1 { crc >> 1 ^ 0xA001 } else { crc >> 1 })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The value that this kind of CRC16 is known to have for this text, and
+    /// in two parts the result is the same.
+    #[test]
+    fn crc16_of_a_known_text() {
+        let text = b"123456789";
+        assert_eq!(crc16(0xFFFF, text.iter().copied()), 0x4B37);
+        let first = crc16(0xFFFF, text[..4].iter().copied());
+        assert_eq!(crc16(first, text[4..].iter().copied()), 0x4B37);
+    }
 
     /// All four combinations of copy/fill and halfword/word.
     #[test]

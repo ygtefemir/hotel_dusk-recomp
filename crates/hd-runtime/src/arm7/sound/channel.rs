@@ -110,6 +110,11 @@ impl Channel {
         self.priority = 1;
     }
 
+    /// Makes the release as short as possible.
+    pub fn cut(&mut self) {
+        self.note.iter_mut().for_each(|note| note.envelope.release = 127);
+    }
+
     /// Changes what the track adds. A released note only follows the fader.
     pub fn follow(&mut self, shape : Shape) {
         self.shape = match self.stage {

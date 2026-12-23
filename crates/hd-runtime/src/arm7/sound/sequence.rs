@@ -38,6 +38,7 @@ struct Player {
     active : bool,
     /// Prepared players wait for this.
     started : bool,
+    paused : bool,
     priority : u8,
     volume : u8,
     fade : i16,
@@ -168,6 +169,16 @@ impl Sequencer {
         self.players[player].started = true;
     }
 
+    /// Command 4, 0x0238a358. The music stops where it is, or goes on from
+    /// there. Its notes do not wait: they end at once and do not come back.
+    pub fn pause(&mut self, player : usize, paused : bool) {
+        self.players[player].paused = paused;
+        for track in self.players[player].tracks.into_iter().flatten().filter(|_| paused) {
+            self.notes(track).for_each(|channel| channel.cut());
+            self.release_notes(player, track);
+        }
+    }
+
     /// Command 1. The notes fade out.
     pub fn stop(&mut self, player : usize) {
         if self.players[player].active {
@@ -269,7 +280,7 @@ impl Sequencer {
             if !(self.players[player].active && self.players[player].started) {
                 continue;
             }
-            if moves {
+            if moves && !self.players[player].paused {
                 self.move_player(mem, player);
             }
             for track in self.players[player].tracks.into_iter().flatten() {

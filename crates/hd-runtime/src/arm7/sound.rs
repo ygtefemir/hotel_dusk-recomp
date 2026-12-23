@@ -118,6 +118,7 @@ impl Sound {
             0x01 => self.sequencer.stop(player),
             0x02 => self.sequencer.prepare(mem, player, b, c, d),
             0x03 => self.sequencer.start(player),
+            0x04 => self.sequencer.pause(player, b != 0),
             0x06 => return self.sequencer.set_player(player, b, c, d),
             0x07 => return self.sequencer.set_tracks(player & 0xFF, b, c, d, a >> 24),
             // Stops voices, captures and alarms that the game started without
@@ -264,6 +265,26 @@ mod tests {
             steps(&mut sound, &mut mem, 10);
             assert_eq!((mem.read32(SHARED + 4), mem.read16(SHARED + 0x20 + 5 * 0x24 + 6)), (busy, value as u16));
         }
+    }
+
+    /// The music makes room for the melody of a new item, and goes on where it
+    /// was: the note of 20 ticks before the end is cut, the rest of the wait and
+    /// the second note come after the break.
+    #[test]
+    fn music_can_pause() {
+        let (mut mem, mut sound) = play(&[0xE1, 240, 0, 60, 127, 20, 62, 127, 20, 0xFF]);
+        let state = |mem : &mut Memory| (mem.read32(SHARED + 4), mem.read16(SHARED + 8));
+        steps(&mut sound, &mut mem, 10);
+        assert_eq!(state(&mut mem), (1 << 5, 1 << 4));
+        for (paused, count, voices) in [(1, 100, 0), (0, 5, 0), (0, 15, 1 << 4)] {
+            write_list(&mut mem, &[[4, 5, paused, 0, 0]]);
+            sound.receive(&mut mem, LIST);
+            steps(&mut sound, &mut mem, count);
+            assert_eq!(state(&mut mem), (1 << 5, voices));
+        }
+        steps(&mut sound, &mut mem, 20);
+        assert_eq!(state(&mut mem), (0, 0));
+        assert!(sound.missing().is_empty());
     }
 
     /// The bowling ball: the game asks which tracks the sound has and makes
