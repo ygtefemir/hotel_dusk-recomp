@@ -4,7 +4,8 @@
 //!
 //! Every scene is drawn twice. The small picture has the size of the screen
 //! and is what the DS would show; the game gets this one. The large picture is
-//! only for the window: with exact corners and smooth edges.
+//! only for the window: with exact corners and smooth edges. A scene of flat
+//! drawings has no large picture, because it would show nothing more.
 
 use crate::geometry::{Corner, Polygon, Scene};
 use crate::io::Io;
@@ -46,6 +47,8 @@ pub struct Large {
     /// How many times larger than the screen of the DS the pictures should be.
     /// 0 for no large pictures.
     pub scale : u32,
+    /// Mix the pixels of textures, so that they are no squares.
+    pub soft : bool,
     /// The large pictures, by their number in `Origins`.
     pub pictures : Option<Texture>,
 }
@@ -167,9 +170,9 @@ impl Painter {
             },
         };
         encoder.copy_texture_to_buffer(self.colors.as_image_copy(), target, self.colors.size());
-        self.submission = self.queue.submit([encoder.finish()]);
+        self.submission = Some(self.queue.submit([encoder.finish()]));
         // Its distances would need a different depth for each pixel
-        if !scene.depth_is_w {
+        if !scene.depth_is_w && !is_flat(scene) {
             self.draw_large(io, &lists.steps, origins);
         }
     }
@@ -213,6 +216,7 @@ impl Painter {
             scene.depth_is_w as u32,
             control & 1,
             raster::smallest_alpha(io) as u32,
+            self.shared.lock().unwrap().soft as u32,
         ];
         self.queue.write_buffer(&self.settings, 0, &bytes(&settings));
         let (textures, palettes) = self.bytes.split_at_mut(TEXTURE_SIZE);
@@ -294,6 +298,31 @@ impl Painter {
         self.picture.unmap();
         Ok(pixels)
     }
+}
+
+/// Whether a scene has only upright rectangles, most of them with textures of
+/// the size of the screen. The people are put together from many such tiles,
+/// often in front of one enlarged picture. Seams would show if each tile were
+/// made smooth by itself, so the window does it with the finished picture.
+fn is_flat(scene : &Scene) -> bool {
+    let is_upright = |polygon : &Polygon| polygon.corners.len() == 4 && sides(polygon).all(|(a, b)| a.w == b.w && (a.x == b.x || a.y == b.y));
+    let tiles = scene.polygons.iter().filter(|polygon| is_tile(polygon)).count();
+    scene.polygons.iter().all(is_upright) && tiles * 2 >= scene.polygons.len()
+}
+
+/// Whether an upright rectangle has no texture or one of the size of the screen.
+fn is_tile(polygon : &Polygon) -> bool {
+    polygon.texture >> 26 & 7 == 0 || sides(polygon).all(|(a, b)| {
+        let length = a.x.abs_diff(b.x) + a.y.abs_diff(b.y);
+        let [s, t] = [3, 4].map(|n| a.values[n].abs_diff(b.values[n]));
+        // Both are rounded, by up to a pixel and by up to a 16th
+        s.min(t) == 0 && s.max(t).abs_diff(length * 16) <= 16
+    })
+}
+
+/// The corners of a polygon, each with the next one.
+fn sides(polygon : &Polygon) -> impl Iterator<Item = (&Corner, &Corner)> {
+    polygon.corners.iter().zip(polygon.corners.iter().cycle().skip(1))
 }
 
 /// The polygons of a scene as the shader wants them, in the order in which
@@ -392,7 +421,6 @@ fn target(device : &Device, format : TextureFormat, scale : u32, layers : u32, s
         format,
         usage : TextureUsages::RENDER_ATTACHMENT | usage,
         view_formats : &[],
-        texture_binding_view_dimension : None,
     })
 }
 
@@ -483,6 +511,45 @@ pub mod tests {
         }
     }
 
+    /// Random colors as textures in banks A and B.
+    fn textured_memory() -> Memory {
+        let mut mem = Memory::default();
+        mem.write32(0x0400_0240, 0x8080);
+        (0..0x8000).step_by(4).for_each(|at| mem.write32(0x0680_0000 + at, (at + 1).wrapping_mul(0x9E37_79B1)));
+        mem.write32(0x0400_0240, 0x8B83);
+        mem.write16(raster::DISP3DCNT, 9);
+        mem.write32(0x0400_0350, 31 << 16);
+        mem.write32(0x0400_0354, 0x7FFF);
+        mem
+    }
+
+    /// Each pixel shows one pixel of the texture.
+    fn polygon(places : &[[i64; 2]], depth : i64, attributes : u32, texture : u32) -> Polygon {
+        let corner = |&[x, y] : &[i64; 2]| Corner {
+            x, y, depth,
+            exact : [x as f32, y as f32],
+            w : 4096,
+            values : [63, 40, 63, (x - 20) * 16, (y - 10) * 16],
+        };
+        Polygon { corners : places.iter().map(corner).collect(), thin : false, attributes, texture, palette : 0 }
+    }
+
+    /// 100x80 pixels. Direct colors, 128x64 pixels, repeated.
+    fn square(left : i64, depth : i64, attributes : u32) -> Polygon {
+        let places = [[left, 10], [left, 90], [left + 100, 90], [left + 100, 10]];
+        polygon(&places, depth, attributes, 7 << 26 | 3 << 16 | 4 << 20 | 3 << 23)
+    }
+
+    /// Draws a scene and gives the small and the large picture back.
+    fn both_pictures(painter : &mut Painter, scale : u32, soft : bool, scene : &Scene) -> (Vec<Pixel>, Vec<[u8; 4]>) {
+        let mut origins = Origins::default();
+        *painter.shared.lock().unwrap() = Large { scale, soft, pictures : None };
+        let small = painter.draw(&textured_memory(), scene, &mut origins);
+        let pictures = std::mem::take(&mut *painter.shared.lock().unwrap()).pictures.unwrap();
+        let large = colors(painter, &pictures, origins.scene(0, 0).parts[0].0 >> 16 & 7);
+        (small, large)
+    }
+
     /// The large picture shows the same as the small one: where all corners are
     /// on whole pixels, each pixel is a square of the same color. A slanted
     /// edge is smooth and lies where the numbers say.
@@ -491,26 +558,6 @@ pub mod tests {
         const SCALE : u32 = 3;
         let mut painter = painter();
         let Some(painter) = painter.as_mut() else { return };
-        let mut mem = Memory::default();
-        mem.write32(0x0400_0240, 0x8080);
-        (0..0x8000).step_by(4).for_each(|at| mem.write32(0x0680_0000 + at, (at + 1).wrapping_mul(0x9E37_79B1)));
-        mem.write32(0x0400_0240, 0x8B83);
-        mem.write16(raster::DISP3DCNT, 9);
-        mem.write32(0x0400_0350, 31 << 16);
-        mem.write32(0x0400_0354, 0x7FFF);
-        let polygon = |places : &[[i64; 2]], depth : i64, attributes : u32, texture : u32| Polygon {
-            corners : places.iter().map(|&[x, y]| Corner {
-                x, y, depth,
-                exact : [x as f32, y as f32],
-                w : 4096,
-                values : [63, 40, 63, (x - 20) * 16, (y - 10) * 16],
-            }).collect(),
-            thin : false, attributes, texture, palette : 0,
-        };
-        // Direct colors, 128x64 pixels, repeated
-        let square = |left : i64, depth, attributes| {
-            polygon(&[[left, 10], [left, 90], [left + 100, 90], [left + 100, 10]], depth, attributes, 7 << 26 | 3 << 16 | 4 << 20 | 3 << 23)
-        };
         let scene = Scene {
             polygons : vec![
                 square(20, 5000, 31 << 16),
@@ -519,11 +566,7 @@ pub mod tests {
             ],
             ..Scene::default()
         };
-        let mut origins = Origins::default();
-        painter.shared.lock().unwrap().scale = SCALE;
-        let small = painter.draw(&mem, &scene, &mut origins);
-        let pictures = std::mem::take(&mut *painter.shared.lock().unwrap()).pictures.unwrap();
-        let large = colors(painter, &pictures, origins.scene(0, 0).parts[0].0 >> 16 & 7);
+        let (small, large) = both_pictures(painter, SCALE, false, &scene);
         let width = WIDTH * SCALE as usize;
         for (at, color) in large.iter().enumerate().take(95 * SCALE as usize * width) {
             let pixel = small[at / width / SCALE as usize * WIDTH + at % width / SCALE as usize];
@@ -537,6 +580,66 @@ pub mod tests {
             let reds = [row_of[row.saturating_sub(1)][0], row_of[row][0], row_of[row + 1][0]];
             assert!(reds[2] == 0 && (60..200).contains(&reds[1]) && (row == 0 || reds[0] == 255), "{row}: {reds:?}");
         }
+    }
+
+    /// Between the middles of two pixels of a texture their colors are mixed,
+    /// and nothing from outside of the polygon gets in.
+    #[test]
+    fn soft_picture() {
+        const SCALE : usize = 4;
+        let mut painter = painter();
+        let Some(painter) = painter.as_mut() else { return };
+        let slanted = polygon(&[[0, 100], [0, 190], [90, 190]], 100, 31 << 16, 0);
+        let scene = Scene { polygons : vec![square(20, 5000, 31 << 16), slanted], ..Scene::default() };
+        let (small, large) = both_pictures(painter, SCALE as u32, true, &scene);
+        let solid = |x : usize, y : usize| small[y * WIDTH + x];
+        let mut checked = 0;
+        for (y, x) in (10 * SCALE..73 * SCALE).flat_map(|y| (20 * SCALE..119 * SCALE).map(move |x| (y, x))) {
+            // The first of the four pixels, and the part of the next one
+            let place = |at : usize, first : usize, last : usize| {
+                let at = (at as f32 + 0.5) / SCALE as f32 - 0.5;
+                let low = at.floor();
+                ([low, low + 1.0].map(|n| (n.max(0.0) as usize).clamp(first, last)), at - low)
+            };
+            let ((columns, right), (rows, down)) = (place(x, 20, 119), place(y, 10, 89));
+            let four = rows.map(|y| columns.map(|x| solid(x, y)));
+            // Where the two triangles of the square meet, the graphics card
+            // looks half a pixel away
+            let along = (90 * SCALE) as f32 - 0.8 * (x as f32 - (20 * SCALE) as f32);
+            // A hole shows the empty background, which is black
+            if (along - y as f32).abs() < 2.0 || four.iter().flatten().any(|pixel| pixel.color == [0; 3]) {
+                continue;
+            }
+            let mix = |a : f32, b : f32, part : f32| a + (b - a) * part;
+            for (n, &found) in large[y * WIDTH * SCALE + x][..3].iter().enumerate() {
+                let [upper, lower] = four.map(|row| mix(row[0].color[n] as f32, row[1].color[n] as f32, right));
+                let wanted = mix(upper, lower, down) * 255.0 / 63.0;
+                assert!((wanted - found as f32).abs() < 6.0, "{x} {y}: {wanted} {found}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 5000, "{checked}");
+    }
+
+    /// Tiles in the size of the screen need no large picture, also in front of an
+    /// enlarged one. Something in space or only an enlarged picture does.
+    #[test]
+    fn flat_scenes() {
+        let flat = |change : fn(&mut Polygon)| {
+            let mut polygon = square(20, 0, 31 << 16);
+            change(&mut polygon);
+            is_flat(&Scene { polygons : vec![square(70, 0, 31 << 16), polygon], ..Scene::default() })
+        };
+        assert!(flat(|_| ()));
+        assert!(!flat(|polygon| polygon.corners[2].w = 5000));
+        assert!(!flat(|polygon| polygon.corners[2].x += 3));
+        let enlarge = |polygon : &mut Polygon| polygon.corners.iter_mut().for_each(|corner| corner.values[3] /= 2);
+        assert!(flat(enlarge));
+        let mut picture = square(20, 0, 31 << 16);
+        enlarge(&mut picture);
+        assert!(!is_flat(&Scene { polygons : vec![picture], ..Scene::default() }));
+        assert!(flat(|polygon| (polygon.texture, polygon.corners[0].values[3]) = (0, 77)));
+        assert!(!flat(|polygon| polygon.corners.truncate(3)));
     }
 
     /// One of the large pictures.

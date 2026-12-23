@@ -1,0 +1,240 @@
+//! The menu over the game, opened with F1: which key does what, and how the
+//! pictures look. Source of the calls: docs.rs/egui and docs.rs/egui-winit.
+
+use crate::controls::{self, ACTIONS, Key, Settings};
+use crate::screen::Drawing;
+use egui::{Color32, Frame, Grid, Id, Modal, RichText, ScrollArea, Ui, ViewportId};
+use egui_winit::State;
+use winit::event::WindowEvent;
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::window::Window;
+
+/// Between the rows, and between the columns.
+const SPACING : [f32; 2] = [16.0, 8.0];
+
+/// Wide enough for the longest text, so that nothing moves when a key changes.
+const COLUMN : f32 = 96.0;
+
+/// Around the menu.
+const MARGIN : i8 = 16;
+
+pub struct Menu {
+    pub is_open : bool,
+    page : Page,
+    /// Translates the events of the window for egui.
+    state : State,
+}
+
+/// What the menu shows besides the settings.
+#[derive(Default)]
+struct Page {
+    /// The action that gets the next key.
+    waiting : Option<usize>,
+    /// Why the settings could not be saved.
+    error : Option<String>,
+}
+
+impl Menu {
+    pub fn new(window : &Window) -> Menu {
+        let state = State::new(egui::Context::default(), ViewportId::ROOT, window, None, None, None);
+        Menu { is_open : false, page : Page::default(), state }
+    }
+
+    pub fn set_open(&mut self, open : bool) {
+        self.is_open = open;
+        self.page = Page::default();
+    }
+
+    pub fn set_error(&mut self, error : Option<String>) {
+        self.page.error = error;
+    }
+
+    /// Has to see all events, also while the menu is closed: where the mouse is
+    /// counts as soon as it opens. Escape closes it.
+    pub fn event(&mut self, window : &Window, event : &WindowEvent, settings : &mut Settings) {
+        if !self.is_open {
+            let _ = self.state.on_window_event(window, event);
+            let _ = self.state.take_egui_input(window);
+            return;
+        }
+        if let WindowEvent::KeyboardInput { event : key, is_synthetic : false, .. } = event
+            && let PhysicalKey::Code(code) = key.physical_key
+            && key.state.is_pressed()
+            && (self.page.waiting.is_some() || code == KeyCode::Escape)
+        {
+            let typed = key.key_without_modifiers().to_text().and_then(|text| text.chars().next());
+            if !key.repeat {
+                self.is_open = self.page.key(code, typed, settings);
+                window.request_redraw();
+            }
+        } else if self.state.on_window_event(window, event).repaint && *event != WindowEvent::RedrawRequested {
+            // After a redraw, `draw` knows whether another one is needed
+            window.request_redraw();
+        }
+    }
+
+    /// One picture of the menu. The player may change the settings or close
+    /// the menu in it.
+    pub fn draw(&mut self, window : &Window, settings : &mut Settings) -> Drawing {
+        let input = self.state.take_egui_input(window);
+        let context = self.state.egui_ctx().clone();
+        let output = context.run_ui(input, |ui| self.is_open &= self.page.show(ui, settings));
+        self.state.handle_platform_output(window, output.platform_output);
+        // Something still moves
+        if output.viewport_output.values().any(|view| view.repaint_delay.is_zero()) {
+            window.request_redraw();
+        }
+        let shapes = context.tessellate(output.shapes, output.pixels_per_point);
+        Drawing { shapes, textures : output.textures_delta, pixels_per_point : output.pixels_per_point }
+    }
+}
+
+impl Page {
+    /// A key was pressed that is not for egui. False if that closes the menu.
+    fn key(&mut self, code : KeyCode, typed : Option<char>, settings : &mut Settings) -> bool {
+        let Some(action) = self.waiting else { return code != KeyCode::Escape };
+        if code == KeyCode::Escape {
+            self.waiting = None;
+        } else if let Some(key) = Key::new(code, typed) {
+            settings.set_key(action, key);
+            self.waiting = None;
+        }
+        true
+    }
+
+    /// False if the player closes the menu.
+    fn show(&mut self, ui : &mut Ui, settings : &mut Settings) -> bool {
+        let content = |ui : &mut Ui| {
+            ui.heading("Kontroller");
+            ui.add_space(SPACING[1]);
+            // Two actions next to each other, so that it is not too high
+            let keys = Grid::new("keys").num_columns(6).min_col_width(COLUMN).spacing(SPACING).show(ui, |ui| {
+                for row in 0..ACTIONS.div_ceil(2) {
+                    [row, row + ACTIONS.div_ceil(2)].into_iter().filter(|&n| n < ACTIONS).for_each(|n| self.row(ui, n, settings));
+                    ui.end_row();
+                }
+            });
+            // The lines below would take the whole window
+            ui.set_max_width(keys.response.rect.width());
+            ui.add_space(SPACING[1]);
+            ui.weak("Sol fare düğmesi kalem, sağ fare düğmesi ikinci parmak.");
+            ui.separator();
+            ui.checkbox(&mut settings.soft, "Dokuları yumuşat");
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Varsayılana dön").clicked() {
+                    (*settings, self.waiting) = (Settings::default(), None);
+                }
+                !ui.button("Kapat (F1)").clicked()
+            }).inner
+        };
+        let room = ui.ctx().content_rect().size() * 0.9;
+        let in_modal = |ui : &mut Ui| {
+            ui.set_max_size(room);
+            // A small window cannot show everything at once
+            ScrollArea::both().show(ui, content).inner
+        };
+        let frame = Frame::popup(ui.style()).inner_margin(MARGIN);
+        Modal::new(Id::unique("menu")).frame(frame).show(ui.ctx(), in_modal).inner
+    }
+
+    /// An action, its key and the button for another key.
+    fn row(&mut self, ui : &mut Ui, action : usize, settings : &Settings) {
+        ui.label(controls::name(action));
+        if self.waiting == Some(action) {
+            ui.label(RichText::new("bir tuşa bas…").color(Color32::YELLOW));
+            if ui.button("vazgeç").clicked() {
+                self.waiting = None;
+            }
+        } else {
+            ui.strong(settings.key(action).label());
+            if ui.button("değiştir").clicked() {
+                self.waiting = Some(action);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+
+    /// The menu without a window.
+    #[derive(Default)]
+    struct Player {
+        context : Context,
+        page : Page,
+        settings : Settings,
+        closed : bool,
+    }
+
+    impl Player {
+        /// Shows the menu and gives the texts in it back, each with a place
+        /// inside of it.
+        fn look(&mut self, events : Vec<Event>) -> Vec<(String, Pos2)> {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)));
+            let input = RawInput { events, screen_rect, ..RawInput::default() };
+            let mut output = self.context.run_ui(input, |ui| self.closed |= !self.page.show(ui, &mut self.settings));
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let text = |shape : Shape| match shape {
+                Shape::Text(text) => Some((text.galley.text().to_string(), text.visual_bounding_rect().center())),
+                _ => None,
+            };
+            shapes.into_iter().filter_map(|shape| text(shape.shape)).collect()
+        }
+
+        /// Clicks on the text number `n` of those that say `text`.
+        fn click(&mut self, text : &str, n : usize) {
+            // The first pictures only measure how large everything is
+            (0..3).for_each(|_| _ = self.look(vec![]));
+            let pos = self.look(vec![]).into_iter().filter(|(found, _)| found == text).nth(n).unwrap().1;
+            let button = |pressed| Event::PointerButton { pos, button : PointerButton::Primary, pressed, modifiers : Modifiers::NONE };
+            self.look(vec![Event::PointerMoved(pos)]);
+            self.look(vec![button(true)]);
+            self.look(vec![button(false)]);
+        }
+    }
+
+    /// Each button changes the key of the action next to it, and Escape
+    /// changes nothing.
+    #[test]
+    fn change_keys() {
+        let mut player = Player::default();
+        // The buttons are found line by line
+        for (n, action) in [(0, 0), (1, 7), (13, 13)] {
+            player.click("değiştir", n);
+            assert_eq!(player.page.waiting, Some(action));
+            assert!(player.page.key(KeyCode::Escape, None, &mut player.settings));
+            assert_eq!((player.page.waiting, &player.settings), (None, &Settings::default()));
+        }
+        player.click("değiştir", 0);
+        // F1 cannot be chosen: still waiting
+        assert!(player.page.key(KeyCode::F1, None, &mut player.settings));
+        assert_eq!(player.page.waiting, Some(0));
+        assert!(player.page.key(KeyCode::KeyG, Some('g'), &mut player.settings));
+        assert_eq!((player.page.waiting, player.settings.key(0).label().as_str()), (None, "G"));
+        assert!(player.look(vec![]).iter().any(|(text, _)| text == "G"));
+        assert!(!player.page.key(KeyCode::Escape, None, &mut player.settings));
+    }
+
+    /// The other buttons do what they say.
+    #[test]
+    fn other_buttons() {
+        let mut player = Player::default();
+        player.click("Dokuları yumuşat", 0);
+        assert!(!player.settings.soft);
+        player.click("değiştir", 0);
+        player.click("vazgeç", 0);
+        assert_eq!(player.page.waiting, None);
+        player.click("Varsayılana dön", 0);
+        assert!(player.settings == Settings::default() && !player.closed);
+        player.click("Kapat (F1)", 0);
+        assert!(player.closed);
+    }
+}

@@ -5,6 +5,8 @@
 @group(0) @binding(0) var picture : texture_2d<u32>;
 @group(0) @binding(1) var large : texture_2d_array<f32>;
 @group(0) @binding(2) var blend : sampler;
+// 1: the pixels of the picture are mixed, too
+@group(0) @binding(3) var<uniform> soft : u32;
 
 struct Corner {
     @builtin(position) place : vec4f,
@@ -48,15 +50,17 @@ fn color_of(pixel : vec2i, at : vec2f) -> vec3f {
     return color;
 }
 
-// Every plain pixel of the picture stays a sharp square. Only on the border of
-// two of them, in the width of one pixel of the window, their colors are mixed:
-// without that some squares would be wider than others when the factor is not
-// a whole number.
+// Every plain pixel of the picture stays a sharp square, unless `soft` is on.
+// Only on the border of two of them, in the width of one pixel of the window,
+// their colors are mixed: without that some squares would be wider than others
+// when the factor is not a whole number. `soft` mixes them all the way from the
+// middle of one to the middle of the next.
 @fragment
 fn color(corner : Corner) -> @location(0) vec4f {
     let at = corner.at * vec2f(textureDimensions(picture));
     let border = round(at);
-    let second = clamp((at - border) / fwidth(at) + 0.5, vec2f(0), vec2f(1));
+    let width = select(fwidth(at), vec2f(1), soft == 1);
+    let second = clamp((at - border) / width + 0.5, vec2f(0), vec2f(1));
     let pixel = vec2i(border);
     var color = vec3f(0);
     for (var n = 0; n < 4; n++) {

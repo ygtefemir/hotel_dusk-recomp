@@ -1,5 +1,7 @@
 //! Runs the game in a window, or without one for a number of frames.
 
+mod controls;
+mod menu;
 mod screen;
 mod speaker;
 mod wav;
@@ -41,7 +43,8 @@ fn main() -> ExitCode {
             let speaker = speaker::open().inspect_err(|e| eprintln!("ses açılamadı, oyun sessiz: {e}")).ok();
             let (speaker, _stream) = speaker.unzip();
             let sound = both(speaker, sound);
-            window::run(move |output, painter| start(Path::new(&path), None, Some(output), Some(painter), sound))
+            let settings = Path::new(&path).with_extension("cfg");
+            window::run(settings, move |output, painter| start(Path::new(&path), None, Some(output), Some(painter), sound))
         }
         // The run stops when the last frame begins to be shown
         Some(frames) => {

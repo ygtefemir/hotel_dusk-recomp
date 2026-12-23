@@ -13,6 +13,8 @@ struct Settings {
     textures : u32,
     // Only pixels with more alpha than this are drawn
     smallest_alpha : i32,
+    // 1: the pixels of textures are mixed in the large pictures
+    soft : u32,
 }
 
 struct Polygon {
@@ -363,6 +365,9 @@ struct Point {
     // Only from places inside of the polygon, also on its edges
     @location(1) @interpolate(perspective, centroid) color : vec3f,
     @location(2) @interpolate(perspective, centroid) texture : vec2f,
+    // The first and last pixel of the texture that the polygon shows. What is
+    // next to them belongs to another picture.
+    @location(3) @interpolate(flat) used : vec4i,
 }
 
 // Half of the width of a line, in pixels of the DS
@@ -393,37 +398,94 @@ fn large_corner(@builtin(vertex_index) n : u32, @builtin(instance_index) index :
     let w = f32(corner.w);
     let place = vec3f(at.x * 2 - 1, 1 - at.y * 2, f32(corner.depth) / f32(0xFFFFFF));
     let values = corner.values;
+    var least = vec2i(corner.values[3], corner.values[4]);
+    var most = least;
+    for (var k = 0u; k < polygon.count; k++) {
+        let other = corners[polygon.first + k].values;
+        least = min(least, vec2i(other[3], other[4]));
+        most = max(most, vec2i(other[3], other[4]));
+    }
+    let start = least >> vec2u(4);
+    let end = max((most + 15) >> vec2u(4), start + 1);
     return Point(
         vec4f(place * w, w),
         index,
         vec3f(f32(values[0]), f32(values[1]), f32(values[2])),
         vec2f(f32(values[3]), f32(values[4])),
+        vec4i(start, end - 1),
     );
 }
 
-fn large_color(point : Point) -> vec4i {
+// A pixel of the texture. All parts are from 0 to 1, and the color has less
+// weight the more transparent it is.
+fn soft_texel(polygon : Polygon, at : vec2i, used : vec4i) -> vec4f {
+    let place = clamp(at, used.xy, used.zw);
+    let found = texel(polygon, place.x, place.y);
+    return vec4f(vec3f(rgb(found.color)) / 63, 1) * f32(found.alpha) / 31;
+}
+
+// Like `color`, but with a mix of the four pixels of the texture around the
+// place.
+fn soft_color(polygon : Polygon, point : Point) -> vec4f {
+    let at = point.texture / 16 - 0.5;
+    let first = floor(at);
+    let part = at - first;
+    let n = vec2i(first);
+    let upper = mix(soft_texel(polygon, n, point.used), soft_texel(polygon, n + vec2i(1, 0), point.used), part.x);
+    let lower = mix(soft_texel(polygon, n + vec2i(0, 1), point.used), soft_texel(polygon, n + 1, point.used), part.x);
+    let mixed = mix(upper, lower, part.y);
+    let texel = mixed.rgb / max(mixed.a, 0.001);
+
+    let vertex = point.color / 63;
+    let alpha = polygon.attributes >> 16 & 0x1F;
+    let format = polygon.texture >> 26 & 7;
+    var part_shown = mixed.a;
+    if (alpha == 0 || alpha == 31) && format != 1 && format != 6 {
+        // Drawn with the solid polygons, so there is nothing in between
+        part_shown = select(0.0, 1.0, part_shown >= 0.5);
+    }
+    let whole = select(f32(alpha), f32(SOLID), alpha == 0);
+    if (polygon.attributes >> 4 & 3) == 1 {
+        return vec4f(mix(vertex, texel, part_shown), whole);
+    }
+    return vec4f(texel * vertex, part_shown * whole);
+}
+
+// Red, green and blue from 0 to 1, alpha from 0 to 31
+fn large_color(point : Point) -> vec4f {
+    let polygon = polygons[point.polygon];
+    if settings.soft == 1 && settings.textures == 1 && (polygon.texture >> 26 & 7) != 0 {
+        let color = soft_color(polygon, point);
+        if color.a < f32(settings.smallest_alpha) + 0.5 {
+            discard;
+        }
+        return color;
+    }
     // What is a whole number may come out a little too small
     let vertex = vec3i(floor(point.color + 1.0 / 256));
     let texture = vec2i(floor(point.texture + 1.0 / 256));
     var corner : Corner;
     corner.values = array(vertex.r, vertex.g, vertex.b, texture.x, texture.y);
-    let color = color(polygons[point.polygon], corner);
+    let color = color(polygon, corner);
     if color.a <= settings.smallest_alpha {
         discard;
     }
-    return color;
+    return vec4f(vec3f(color.rgb) / 63, f32(color.a));
 }
 
-// Colors from 0 to 1 here
-fn large_result(color : vec4i) -> vec4f {
-    let part = f32(color.a + 1) / 32;
-    return vec4f(vec3f(color.rgb) / 63 * part, part);
+fn is_solid(color : vec4f) -> bool {
+    return color.a > f32(SOLID) - 0.5;
+}
+
+fn large_result(color : vec4f) -> vec4f {
+    let part = (color.a + 1) / 32;
+    return vec4f(color.rgb * part, part);
 }
 
 @fragment
 fn large_solid(point : Point) -> @location(0) vec4f {
     let color = large_color(point);
-    if color.a < SOLID {
+    if !is_solid(color) {
         discard;
     }
     return large_result(color);
@@ -432,7 +494,7 @@ fn large_solid(point : Point) -> @location(0) vec4f {
 @fragment
 fn large_translucent(point : Point) -> @location(0) vec4f {
     let color = large_color(point);
-    if color.a == SOLID {
+    if is_solid(color) {
         discard;
     }
     return large_result(color);

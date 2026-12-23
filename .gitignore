@@ -5,6 +5,8 @@
 
 # Saved games
 *.sav
+# Settings of the player
+*.cfg
 *.bmp
 *.wav
 

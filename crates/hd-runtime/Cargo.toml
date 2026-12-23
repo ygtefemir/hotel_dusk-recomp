@@ -11,8 +11,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Window, mouse and keyboard
 winit = "0.30"
 # Graphics card; its answers come as futures, pollster waits for them
-wgpu = "31"
+wgpu = "30" # the one that egui wants
 pollster = "1"
+# The menu
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.38", default-features = false }
+egui-wgpu = { version = "0.38", default-features = false }
 # Speakers
 cpal = "0.18"
 

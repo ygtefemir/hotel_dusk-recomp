@@ -1,13 +1,17 @@
-//! The window: both screens next to each other, the mouse as the pen
-//! and the keyboard as the buttons.
+//! The window: both screens next to each other, the mouse as the pen (the right
+//! button is a second finger) and the keyboard as the buttons. F1 opens a menu
+//! over it.
 //!
 //! The console is held like a book, turned by 90 degrees: the upper screen is
 //! the left page and the touch screen the right one.
 
+use crate::controls::{Action, Settings};
+use crate::menu::Menu;
 use crate::screen::{Place, Screen};
 use hd_runtime::gpu::Painter;
 use hd_runtime::video::{HEIGHT, Input, Output, Pen, Screens, Shown, WIDTH};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -57,37 +61,39 @@ fn pen(x : f32, y : f32) -> Pen {
     (screen == 1).then_some((x as u8, y as u8))
 }
 
-/// Keys by their place on the keyboard, not by what is printed on them, and
-/// the buttons they press. GBATEK, "GBA Keypad Input"; X and Y come
-/// after those. A button for a direction is the one that points there while
-/// the console is held like a book.
-const KEYS : [(KeyCode, u16); 13] = [
-    (KeyCode::KeyX, 1 << 0),         // A
-    (KeyCode::KeyZ, 1 << 1),         // B
-    (KeyCode::ShiftLeft, 1 << 2),    // SELECT
-    (KeyCode::ShiftRight, 1 << 2),
-    (KeyCode::Enter, 1 << 3),        // START
-    (KeyCode::ArrowUp, 1 << 4),      // right
-    (KeyCode::ArrowDown, 1 << 5),    // left
-    (KeyCode::ArrowLeft, 1 << 6),    // up
-    (KeyCode::ArrowRight, 1 << 7),   // down
-    (KeyCode::KeyW, 1 << 8),         // R
-    (KeyCode::KeyQ, 1 << 9),         // L
-    (KeyCode::KeyS, 1 << 10),        // X
-    (KeyCode::KeyA, 1 << 11),        // Y
-];
+/// What presses on the touch screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Finger {
+    /// The left mouse button, which follows the mouse.
+    Mouse,
+    /// The right mouse button stays where it was pressed: a second finger,
+    /// for the switches that have to be pushed together.
+    Pinned,
+    /// A finger on the monitor.
+    Touch(u64),
+}
 
-/// Keeps the console closed while it is held. Some puzzles want that.
-const LID : KeyCode = KeyCode::Space;
-/// Blows into the microphone.
-const BLOW : KeyCode = KeyCode::KeyM;
+/// The screen of the console feels only one place. With several fingers on it
+/// that is the one in the middle between them.
+fn middle(fingers : impl Iterator<Item = (u8, u8)>) -> Pen {
+    let (x, y, count) = fingers.fold((0, 0, 0), |(x, y, n), at| (x + at.0 as u32, y + at.1 as u32, n + 1));
+    (count > 0).then(|| ((x / count) as u8, (y / count) as u8))
+}
+
+/// Opens and closes the menu.
+const MENU : KeyCode = KeyCode::F1;
 
 /// Shared by the window and the game, which run in threads of their own.
 struct Shared {
     /// A finished picture that is not in the window yet.
     screens : Option<Screens>,
     input : Input,
+    /// The game stands still.
+    paused : bool,
 }
+
+/// With what wakes the game when it may go on.
+type Link = Arc<(Mutex<Shared>, Condvar)>;
 
 /// What the game tells the window.
 enum Event {
@@ -105,10 +111,11 @@ impl Drop for End {
 }
 
 /// Opens the window and runs `game` with the output for its pictures and the
-/// painter for its 3D scenes. Ends the program when the window is closed.
-pub fn run(game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+/// painter for its 3D scenes. Ends the program when the window is closed. The
+/// settings of the player are in the file `path`.
+pub fn run(path : PathBuf, game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static) -> Result<(), String> {
     let events = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
-    let shared = Arc::new(Mutex::new(Shared { screens : None, input : Input::default() }));
+    let shared = Link::new((Mutex::new(Shared { screens : None, input : Input::default(), paused : false }), Condvar::new()));
     let (proxy, end) = (events.create_proxy(), End(events.create_proxy()));
     let output = output(shared.clone(), move || {
         let _ = proxy.send_event(Event::Picture);
@@ -122,14 +129,14 @@ pub fn run(game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 's
 
     let mut book = Book {
         shared,
+        settings : Settings::open(&path),
+        path,
         start : Some(Box::new(start)),
         game : None,
         open : None,
         mouse : None,
-        held : false,
-        buttons : 0,
-        lid_closed : false,
-        blowing : false,
+        fingers : Vec::new(),
+        keys : Vec::new(),
         result : Ok(()),
         ended : false,
     };
@@ -145,17 +152,20 @@ type Game = JoinHandle<Result<(), String>>;
 
 /// The window and what the player does in it.
 struct Book {
-    shared : Arc<Mutex<Shared>>,
+    shared : Link,
+    settings : Settings,
+    /// The file of the settings.
+    path : PathBuf,
     /// Starts the game, as soon as the window is open.
     start : Option<Box<dyn FnOnce(Painter) -> Game>>,
     game : Option<Game>,
-    open : Option<(Arc<Window>, Screen)>,
+    open : Option<(Arc<Window>, Screen, Menu)>,
     /// In pixels of the window.
     mouse : Option<PhysicalPosition<f64>>,
-    held : bool,
-    buttons : u16,
-    lid_closed : bool,
-    blowing : bool,
+    /// Where they press, in pixels of the window.
+    fingers : Vec<(Finger, PhysicalPosition<f64>)>,
+    /// The keys that are held.
+    keys : Vec<KeyCode>,
     result : Result<(), String>,
     ended : bool,
 }
@@ -165,16 +175,21 @@ impl ApplicationHandler<Event> for Book {
     fn resumed(&mut self, events : &ActiveEventLoop) {
         match open(events) {
             Ok((window, screen, painter)) => {
-                self.open = Some((window, screen));
+                screen.set_soft(self.settings.soft);
+                let menu = Menu::new(&window);
+                self.open = Some((window, screen, menu));
                 self.game = self.start.take().map(|start| start(painter));
             }
-            Err(error) => self.stop(events, Err(format!("pencere açılamadı: {error}"))),
+            Err(error) => {
+                self.result = Err(format!("pencere açılamadı: {error}"));
+                events.exit();
+            }
         }
     }
 
     fn user_event(&mut self, events : &ActiveEventLoop, event : Event) {
         match event {
-            Event::Picture => self.open.iter().for_each(|(window, _)| window.request_redraw()),
+            Event::Picture => self.open.iter().for_each(|(window, ..)| window.request_redraw()),
             Event::Ended => {
                 self.ended = true;
                 events.exit();
@@ -183,7 +198,9 @@ impl ApplicationHandler<Event> for Book {
     }
 
     fn window_event(&mut self, events : &ActiveEventLoop, _ : WindowId, event : WindowEvent) {
-        let Some((window, screen)) = &mut self.open else { return };
+        let Some((window, screen, menu)) = &mut self.open else { return };
+        let (was_open, old) = (menu.is_open, self.settings.clone());
+        menu.event(window, &event, &mut self.settings);
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(size) => {
@@ -192,51 +209,89 @@ impl ApplicationHandler<Event> for Book {
             }
             WindowEvent::RedrawRequested => {
                 // Turning the pages takes a while; the game does not wait for it
-                let screens = self.shared.lock().unwrap().screens.take();
+                let screens = self.shared.0.lock().unwrap().screens.take();
                 screens.iter().for_each(|screens| screen.load(&book(screens)));
-                if let Err(error) = screen.show() {
-                    self.stop(events, Err(error));
+                let drawing = menu.is_open.then(|| menu.draw(window, &mut self.settings));
+                if let Err(error) = screen.show(drawing) {
+                    self.result = Err(error);
+                    events.exit();
                 }
-                return;
             }
-            WindowEvent::CursorMoved { position, .. } => self.mouse = Some(position),
-            WindowEvent::MouseInput { state, button : MouseButton::Left, .. } => self.held = state.is_pressed(),
-            // A finger on the monitor
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = Some(position);
+                self.fingers.iter_mut().filter(|(finger, _)| *finger == Finger::Mouse).for_each(|(_, at)| *at = position);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let finger = match button {
+                    MouseButton::Left => Finger::Mouse,
+                    MouseButton::Right => Finger::Pinned,
+                    _ => return,
+                };
+                let at = self.mouse.filter(|_| state.is_pressed());
+                press(&mut self.fingers, finger, at);
+            }
             WindowEvent::Touch(touch) => {
-                self.mouse = Some(touch.location);
-                self.held = matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved);
+                let down = matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved);
+                press(&mut self.fingers, Finger::Touch(touch.id), down.then_some(touch.location));
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else { return };
-                let pressed = event.state.is_pressed();
-                match code {
-                    LID => self.lid_closed = pressed,
-                    BLOW => self.blowing = pressed,
-                    _ => {
-                        let Some((_, button)) = KEYS.iter().find(|(key, _)| *key == code) else { return };
-                        self.buttons = if pressed { self.buttons | button } else { self.buttons & !button };
-                    }
+            WindowEvent::KeyboardInput { event : key, .. } => {
+                let PhysicalKey::Code(code) = key.physical_key else { return };
+                self.keys.retain(|held| *held != code);
+                if key.state.is_pressed() {
+                    self.keys.push(code);
+                }
+                if code == MENU && key.state.is_pressed() && !key.repeat {
+                    menu.set_open(!menu.is_open);
                 }
             }
             // Other windows get to know when the keys go up
             WindowEvent::Focused(false) => {
-                (self.held, self.buttons, self.lid_closed, self.blowing) = (false, 0, false, false);
+                self.fingers.clear();
+                self.keys.clear();
             }
-            _ => return,
+            _ => {}
         }
-        let pen = self.mouse.filter(|_| self.held).and_then(|mouse| {
-            let (x, y) = in_book(mouse, screen.place());
+        if self.settings != old {
+            screen.set_soft(self.settings.soft);
+            menu.set_error(self.settings.save(&self.path).err());
+        }
+        // Nothing that was pressed for the menu may reach the game
+        if menu.is_open || was_open {
+            self.fingers.clear();
+            self.keys.clear();
+        }
+        if menu.is_open != was_open || self.settings != old {
+            window.request_redraw();
+        }
+        let place = screen.place();
+        let pen = middle(self.fingers.iter().filter_map(|(_, at)| {
+            let (x, y) = in_book(*at, place);
             pen(x, y)
-        });
-        self.shared.lock().unwrap().input = Input { pen, buttons : self.buttons, lid_closed : self.lid_closed, blowing : self.blowing };
+        }));
+        let mut shared = self.shared.0.lock().unwrap();
+        shared.input = Input { pen, ..input(&self.settings, &self.keys) };
+        shared.paused = menu.is_open;
+        self.shared.1.notify_one();
     }
 }
 
-impl Book {
-    fn stop(&mut self, events : &ActiveEventLoop, result : Result<(), String>) {
-        self.result = result;
-        events.exit();
+/// What the held keys do.
+fn input(settings : &Settings, keys : &[KeyCode]) -> Input {
+    let mut input = Input::default();
+    for action in keys.iter().filter_map(|key| settings.action(*key)) {
+        match action {
+            Action::Button(button) => input.buttons |= button,
+            Action::Lid => input.lid_closed = true,
+            Action::Blow => input.blowing = true,
+        }
     }
+    input
+}
+
+/// Puts a finger down or moves it. Without a place it is lifted.
+fn press(fingers : &mut Vec<(Finger, PhysicalPosition<f64>)>, finger : Finger, at : Option<PhysicalPosition<f64>>) {
+    fingers.retain(|(other, _)| *other != finger);
+    fingers.extend(at.map(|at| (finger, at)));
 }
 
 /// Opens the window in the middle of the monitor, as large as four fifths of
@@ -259,9 +314,9 @@ fn open(events : &ActiveEventLoop) -> Result<(Arc<Window>, Screen, Painter), Str
         middle(corner.x, room.width, size.width),
         middle(corner.y, room.height, size.height),
     ));
-    let (screen, painter) = Screen::new(window.clone(), book)?;
+    let (mut screen, painter) = Screen::new(window.clone(), book)?;
     // Black until the first picture is there
-    screen.show()?;
+    screen.show(None)?;
     window.set_visible(true);
     Ok((window, screen, painter))
 }
@@ -272,8 +327,9 @@ fn in_book(at : PhysicalPosition<f64>, place : Place) -> (f32, f32) {
 }
 
 /// Hands pictures to the window, and holds the game back to the speed of the
-/// console. `tell` lets the window know about a new picture.
-fn output(shared : Arc<Mutex<Shared>>, tell : impl Fn() + Send + 'static) -> Output {
+/// console, or completely while the menu is open. `tell` lets the window know
+/// about a new picture.
+fn output(shared : Link, tell : impl Fn() + Send + 'static) -> Output {
     let mut next = Instant::now();
     Box::new(move |screens| {
         next += FRAME_TIME;
@@ -283,13 +339,10 @@ fn output(shared : Arc<Mutex<Shared>>, tell : impl Fn() + Send + 'static) -> Out
         }
         std::thread::sleep(next.saturating_duration_since(now));
         let screens = screens.clone();
-        let input = {
-            let mut shared = shared.lock().unwrap();
-            shared.screens = Some(screens);
-            shared.input
-        };
+        let (shared, wake) = &*shared;
+        shared.lock().unwrap().screens = Some(screens);
         tell();
-        input
+        wake.wait_while(shared.lock().unwrap(), |shared| shared.paused).unwrap().input
     })
 }
 
@@ -343,6 +396,21 @@ mod tests {
         assert_eq!(outside.map(|(x, y)| pen(x, y)), [None; 4]);
     }
 
+    /// Two fingers feel like one in the middle, and each can be lifted alone.
+    #[test]
+    fn two_fingers() {
+        let at = PhysicalPosition::new;
+        let mut fingers = Vec::new();
+        press(&mut fingers, Finger::Pinned, Some(at(1.0, 2.0)));
+        press(&mut fingers, Finger::Mouse, Some(at(3.0, 4.0)));
+        press(&mut fingers, Finger::Mouse, Some(at(5.0, 6.0)));
+        assert!(fingers == [(Finger::Pinned, at(1.0, 2.0)), (Finger::Mouse, at(5.0, 6.0))]);
+        press(&mut fingers, Finger::Pinned, None);
+        assert!(fingers == [(Finger::Mouse, at(5.0, 6.0))]);
+        let places = [(250, 48), (230, 144)];
+        assert_eq!([2, 1, 0].map(|n| middle(places[..n].iter().copied())), [Some((240, 96)), Some((250, 48)), None]);
+    }
+
     /// The mouse points at the same pixel in a window of any size.
     #[test]
     fn mouse_follows_the_size() {
@@ -352,17 +420,47 @@ mod tests {
         assert_eq!(at(99.0, 20.0).0, -0.4);
     }
 
+    fn link(input : Input, paused : bool) -> Link {
+        Link::new((Mutex::new(Shared { screens : None, input, paused }), Condvar::new()))
+    }
+
+    /// While the menu is open the window gets one more picture, and the game
+    /// waits. Then it goes on with the newest input.
+    #[test]
+    fn menu_stops_the_game() {
+        let shared = link(Input::default(), true);
+        let mut output = output(shared.clone(), || ());
+        let game = std::thread::spawn(move || output(&[1, 2].map(|color| vec![shown(color); WIDTH * HEIGHT])));
+        std::thread::sleep(5 * FRAME_TIME);
+        assert!(!game.is_finished());
+        let mut state = shared.0.lock().unwrap();
+        assert!(state.screens.is_some());
+        (state.paused, state.input.buttons) = (false, 5);
+        shared.1.notify_one();
+        drop(state);
+        assert_eq!(game.join().unwrap().buttons, 5);
+    }
+
+    /// Several keys work together; one without an action does nothing.
+    #[test]
+    fn held_keys() {
+        let settings = Settings::default();
+        let held = [KeyCode::KeyX, KeyCode::KeyG, KeyCode::Space, KeyCode::ArrowUp];
+        assert!(input(&settings, &held) == Input { buttons : 1 << 0 | 1 << 4, lid_closed : true, ..Input::default() });
+        assert!(input(&settings, &[KeyCode::KeyM]) == Input { blowing : true, ..Input::default() });
+    }
+
     /// The game waits for the speed of the console, and gets the input.
     #[test]
     fn output_keeps_the_speed() {
         let input = Input { pen : Some((3, 4)), buttons : 5, ..Input::default() };
-        let shared = Arc::new(Mutex::new(Shared { screens : None, input }));
+        let shared = link(input, false);
         let mut output = output(shared.clone(), || ());
         let screens = [1, 2].map(|color| vec![shown(color); WIDTH * HEIGHT]);
         let start = Instant::now();
         assert!((0..6).all(|_| output(&screens) == input));
         assert!(start.elapsed() >= 5 * FRAME_TIME);
-        let picture = book(&shared.lock().unwrap().screens.take().unwrap());
+        let picture = book(&shared.0.lock().unwrap().screens.take().unwrap());
         assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH + GAP]], [1, 2].map(shown));
     }
 

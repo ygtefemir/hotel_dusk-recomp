@@ -1,6 +1,8 @@
 //! Brings pictures into the window with the graphics card. Source of the
 //! calls: docs.rs/wgpu.
 
+use egui::{ClippedPrimitive, TexturesDelta};
+use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use hd_runtime::gpu::{self, Large, Painter};
 use hd_runtime::video::Shown;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,15 @@ pub fn place(picture : (u32, u32), window : (u32, u32)) -> Place {
     Place { left : border(window.0, picture.0), top : border(window.1, picture.1), scale }
 }
 
+/// A picture of the menu.
+pub struct Drawing {
+    pub shapes : Vec<ClippedPrimitive>,
+    /// Pictures that the shapes use, like the letters: what is new and what is
+    /// not needed anymore.
+    pub textures : TexturesDelta,
+    pub pixels_per_point : f32,
+}
+
 pub struct Screen {
     surface : Surface<'static>,
     config : SurfaceConfiguration,
@@ -34,6 +45,9 @@ pub struct Screen {
     /// The large pictures that the parts of `picture` are in.
     large : Texture,
     sampler : Sampler,
+    /// What the shader has to know besides the pictures.
+    settings : Buffer,
+    menu : Renderer,
     shared : Arc<Mutex<Large>>,
 }
 
@@ -53,7 +67,7 @@ impl Screen {
         let mut config = surface.get_default_config(&adapter, width, height).ok_or("ekran kartı pencereye çizemiyor")?;
         // The colors of the game go to the window as they are
         let formats = surface.get_capabilities(&adapter).formats;
-        config.format = formats.into_iter().find(|format| !format.has_srgb_suffix()).unwrap_or(config.format);
+        config.format = formats.into_iter().find(|format| !format.is_srgb()).unwrap_or(config.format);
         // In step with the monitor, and never more than one picture ahead
         config.present_mode = PresentMode::AutoVsync;
         config.desired_maximum_frame_latency = 1;
@@ -67,10 +81,17 @@ impl Screen {
             min_filter : FilterMode::Linear,
             ..Default::default()
         });
+        let settings = device.create_buffer(&BufferDescriptor {
+            label : None,
+            size : 4,
+            usage : BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation : false,
+        });
         let large = texture(&device, TextureFormat::Rgba8Unorm, (1, 1), TextureUsages::empty());
         let shared = Arc::new(Mutex::new(Large::default()));
         let painter = Painter::new(device.clone(), queue.clone(), shared.clone());
-        let screen = Screen { surface, config, device, queue, pipeline, picture, large, sampler, shared };
+        let menu = Renderer::new(&device, config.format, RendererOptions::default());
+        let screen = Screen { surface, config, device, queue, pipeline, picture, large, sampler, settings, menu, shared };
         screen.tell_scale();
         Ok((screen, painter))
     }
@@ -79,6 +100,12 @@ impl Screen {
     fn tell_scale(&self) {
         let scale = self.place().scale.ceil() as u32;
         self.shared.lock().unwrap().scale = scale.clamp(1, LARGEST_SCALE);
+    }
+
+    /// Whether pixels are mixed or stay squares.
+    pub fn set_soft(&self, soft : bool) {
+        self.shared.lock().unwrap().soft = soft;
+        self.queue.write_buffer(&self.settings, 0, &(soft as u32).to_le_bytes());
     }
 
     /// The window has another size now. It is 0 while the window is minimized.
@@ -106,9 +133,20 @@ impl Screen {
         self.queue.write_texture(self.picture.as_image_copy(), &bytes, rows, self.picture.size());
     }
 
-    /// Draws the picture into the window. Waits for the monitor if it is
-    /// behind.
-    pub fn show(&self) -> Result<(), String> {
+    /// Draws the picture into the window, and the menu over it. Waits for the
+    /// monitor if it is behind.
+    pub fn show(&mut self, menu : Option<Drawing>) -> Result<(), String> {
+        let Some(mut menu) = menu else { return self.draw(None) };
+        // The next drawings count on these, also if nobody can see this one
+        for (id, changes) in menu.textures.set.drain() {
+            changes.iter().for_each(|change| self.menu.update_texture(&self.device, &self.queue, id, change));
+        }
+        let result = self.draw(Some(&menu));
+        menu.textures.free.drain().for_each(|id| self.menu.free_texture(&id));
+        result
+    }
+
+    fn draw(&mut self, menu : Option<&Drawing>) -> Result<(), String> {
         use CurrentSurfaceTexture::*;
         let target = match self.surface.get_current_texture() {
             Success(target) | Suboptimal(target) => target,
@@ -124,6 +162,12 @@ impl Screen {
         let view = target.texture.create_view(&Default::default());
         let bindings = self.bindings();
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let size_in_pixels = [self.config.width, self.config.height];
+        let menu = menu.map(|menu| (&menu.shapes, ScreenDescriptor { size_in_pixels, pixels_per_point : menu.pixels_per_point }));
+        if let Some((shapes, size)) = &menu {
+            // It only has commands of its own for shapes that we do not use
+            self.menu.update_buffers(&self.device, &self.queue, &mut encoder, shapes, size);
+        }
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments : &[Some(RenderPassColorAttachment {
                 view : &view,
@@ -139,6 +183,11 @@ impl Screen {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bindings, &[]);
         pass.draw(0..4, 0..1);
+        // Ends the pass when it is dropped
+        let mut pass = pass.forget_lifetime();
+        if let Some((shapes, size)) = &menu {
+            self.menu.render(&mut pass, shapes, size);
+        }
         drop(pass);
         self.queue.submit([encoder.finish()]);
         self.queue.present(target);
@@ -155,6 +204,7 @@ impl Screen {
                 BindGroupEntry { binding : 0, resource : BindingResource::TextureView(&self.picture.create_view(&Default::default())) },
                 BindGroupEntry { binding : 1, resource : BindingResource::TextureView(&large) },
                 BindGroupEntry { binding : 2, resource : BindingResource::Sampler(&self.sampler) },
+                BindGroupEntry { binding : 3, resource : self.settings.as_entire_binding() },
             ],
         })
     }
@@ -171,7 +221,6 @@ fn texture(device : &Device, format : TextureFormat, size : (u32, u32), usage : 
         format,
         usage : TextureUsages::TEXTURE_BINDING | usage,
         view_formats : &[],
-        texture_binding_view_dimension : None,
     })
 }
 
