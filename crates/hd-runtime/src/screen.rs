@@ -1,7 +1,9 @@
 //! Brings pictures into the window with the graphics card. Source of the
 //! calls: docs.rs/wgpu.
 
-use std::sync::Arc;
+use hd_runtime::gpu::{self, Large, Painter};
+use hd_runtime::video::Shown;
+use std::sync::{Arc, Mutex};
 use wgpu::*;
 use winit::window::Window;
 
@@ -29,24 +31,23 @@ pub struct Screen {
     queue : Queue,
     pipeline : RenderPipeline,
     picture : Texture,
-    bindings : BindGroup,
+    /// The large pictures that the parts of `picture` are in.
+    large : Texture,
+    sampler : Sampler,
+    shared : Arc<Mutex<Large>>,
 }
 
+/// Larger pictures than this would be more work than one can see.
+const LARGEST_SCALE : u32 = 8;
+
 impl Screen {
-    /// For pictures of `size`.
-    pub fn new(window : Arc<Window>, size : (u32, u32)) -> Result<Screen, String> {
+    /// For pictures of `size`. The painter draws the 3D scenes with the same
+    /// graphics card, so that the window can use its pictures.
+    pub fn new(window : Arc<Window>, size : (u32, u32)) -> Result<(Screen, Painter), String> {
         let window_size = window.inner_size();
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window).map_err(|e| e.to_string())?;
-        // Of two graphics cards the one that saves the battery: this is little work
-        let options = RequestAdapterOptions {
-            power_preference : PowerPreference::LowPower,
-            compatible_surface : Some(&surface),
-            ..Default::default()
-        };
-        let adapter = pollster::block_on(instance.request_adapter(&options)).map_err(|e| e.to_string())?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&DeviceDescriptor::default())).map_err(|e| e.to_string())?;
+        let (adapter, device, queue) = gpu::open(&instance, Some(&surface))?;
 
         let (width, height) = (window_size.width.max(1), window_size.height.max(1));
         let mut config = surface.get_default_config(&adapter, width, height).ok_or("ekran kartı pencereye çizemiyor")?;
@@ -58,33 +59,26 @@ impl Screen {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
 
-        let picture = device.create_texture(&TextureDescriptor {
-            label : None,
-            size : Extent3d { width : size.0, height : size.1, depth_or_array_layers : 1 },
-            mip_level_count : 1,
-            sample_count : 1,
-            dimension : TextureDimension::D2,
-            format : TextureFormat::Bgra8Unorm,
-            usage : TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats : &[],
-            texture_binding_view_dimension : None,
-        });
+        // The four numbers of a `Shown`
+        let picture = texture(&device, TextureFormat::Rgba32Uint, size, TextureUsages::COPY_DST);
         let pipeline = pipeline(&device, config.format);
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter : FilterMode::Linear,
             min_filter : FilterMode::Linear,
             ..Default::default()
         });
-        let view = picture.create_view(&Default::default());
-        let bindings = device.create_bind_group(&BindGroupDescriptor {
-            label : None,
-            layout : &pipeline.get_bind_group_layout(0),
-            entries : &[
-                BindGroupEntry { binding : 0, resource : BindingResource::TextureView(&view) },
-                BindGroupEntry { binding : 1, resource : BindingResource::Sampler(&sampler) },
-            ],
-        });
-        Ok(Screen { surface, config, device, queue, pipeline, picture, bindings })
+        let large = texture(&device, TextureFormat::Rgba8Unorm, (1, 1), TextureUsages::empty());
+        let shared = Arc::new(Mutex::new(Large::default()));
+        let painter = Painter::new(device.clone(), queue.clone(), shared.clone());
+        let screen = Screen { surface, config, device, queue, pipeline, picture, large, sampler, shared };
+        screen.tell_scale();
+        Ok((screen, painter))
+    }
+
+    /// The large pictures have at least as many pixels as the window.
+    fn tell_scale(&self) {
+        let scale = self.place().scale.ceil() as u32;
+        self.shared.lock().unwrap().scale = scale.clamp(1, LARGEST_SCALE);
     }
 
     /// The window has another size now. It is 0 while the window is minimized.
@@ -92,6 +86,7 @@ impl Screen {
         if width > 0 && height > 0 {
             (self.config.width, self.config.height) = (width, height);
             self.surface.configure(&self.device, &self.config);
+            self.tell_scale();
         }
     }
 
@@ -99,10 +94,15 @@ impl Screen {
         place((self.picture.width(), self.picture.height()), (self.config.width, self.config.height))
     }
 
-    /// Replaces the picture; one 0x00RRGGBB value per pixel.
-    pub fn load(&self, picture : &[u32]) {
-        let bytes : Vec<u8> = picture.iter().flat_map(|pixel| pixel.to_le_bytes()).collect();
-        let rows = TexelCopyBufferLayout { offset : 0, bytes_per_row : Some(self.picture.width() * 4), rows_per_image : None };
+    /// Replaces the picture.
+    pub fn load(&mut self, picture : &[Shown]) {
+        // They are new ones after the size of the window has changed
+        if let Some(large) = &self.shared.lock().unwrap().pictures {
+            self.large = large.clone();
+        }
+        let numbers = picture.iter().flat_map(|pixel| [pixel.color, pixel.origin.rest, pixel.origin.parts[0].0, pixel.origin.parts[1].0]);
+        let bytes : Vec<u8> = numbers.flat_map(u32::to_le_bytes).collect();
+        let rows = TexelCopyBufferLayout { offset : 0, bytes_per_row : Some(self.picture.width() * 16), rows_per_image : None };
         self.queue.write_texture(self.picture.as_image_copy(), &bytes, rows, self.picture.size());
     }
 
@@ -122,6 +122,7 @@ impl Screen {
             Lost | Validation => return Err("ekran kartıyla bağlantı koptu".into()),
         };
         let view = target.texture.create_view(&Default::default());
+        let bindings = self.bindings();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments : &[Some(RenderPassColorAttachment {
@@ -136,13 +137,42 @@ impl Screen {
         let size = |pixels : u32| pixels as f32 * scale;
         pass.set_viewport(left, top, size(self.picture.width()), size(self.picture.height()), 0.0, 1.0);
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bindings, &[]);
+        pass.set_bind_group(0, &bindings, &[]);
         pass.draw(0..4, 0..1);
         drop(pass);
         self.queue.submit([encoder.finish()]);
         self.queue.present(target);
         Ok(())
     }
+
+    /// What the shader reads.
+    fn bindings(&self) -> BindGroup {
+        let large = self.large.create_view(&TextureViewDescriptor { dimension : Some(TextureViewDimension::D2Array), ..Default::default() });
+        self.device.create_bind_group(&BindGroupDescriptor {
+            label : None,
+            layout : &self.pipeline.get_bind_group_layout(0),
+            entries : &[
+                BindGroupEntry { binding : 0, resource : BindingResource::TextureView(&self.picture.create_view(&Default::default())) },
+                BindGroupEntry { binding : 1, resource : BindingResource::TextureView(&large) },
+                BindGroupEntry { binding : 2, resource : BindingResource::Sampler(&self.sampler) },
+            ],
+        })
+    }
+}
+
+/// A picture that a shader can read.
+fn texture(device : &Device, format : TextureFormat, size : (u32, u32), usage : TextureUsages) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label : None,
+        size : Extent3d { width : size.0, height : size.1, depth_or_array_layers : 1 },
+        mip_level_count : 1,
+        sample_count : 1,
+        dimension : TextureDimension::D2,
+        format,
+        usage : TextureUsages::TEXTURE_BINDING | usage,
+        view_formats : &[],
+        texture_binding_view_dimension : None,
+    })
 }
 
 /// Draws one rectangle with `screen.wgsl`.

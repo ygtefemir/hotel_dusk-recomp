@@ -119,10 +119,16 @@ impl Sound {
             0x02 => self.sequencer.prepare(mem, player, b, c, d),
             0x03 => self.sequencer.start(player),
             0x06 => return self.sequencer.set_player(player, b, c, d),
+            0x07 => return self.sequencer.set_tracks(player & 0xFF, b, c, d, a >> 24),
+            // Stops voices, captures and alarms that the game started without
+            // a player. It never does, so only the empty list comes, when the
+            // console is closed.
+            0x0D => return [a, b, c] == [0; 3],
             0x1D => self.sequencer.shared = Some(a),
             0x1E => self.sequencer.forget_sequences(a..=b),
             0x1F => self.sequencer.forget_banks(a..=b),
             0x20 => self.sequencer.forget_waves(&mut self.voices, a..=b),
+            0x21 => self.sequencer.show_tracks(mem, a),
             _ => return false,
         }
         true
@@ -258,6 +264,22 @@ mod tests {
             steps(&mut sound, &mut mem, 10);
             assert_eq!((mem.read32(SHARED + 4), mem.read16(SHARED + 0x20 + 5 * 0x24 + 6)), (busy, value as u16));
         }
+    }
+
+    /// The bowling ball: the game asks which tracks the sound has and makes
+    /// the first one an octave higher.
+    #[test]
+    fn game_changes_the_pitch() {
+        const COPY : u32 = 0x0200_6000;
+        let (mut mem, mut sound) = play(&[0xC7, 0, 60, 127, 0, 0x80, 0x87, 0x68, 0xFF]);
+        steps(&mut sound, &mut mem, 5);
+        let before = sound.voices[4].setting.period;
+        write_list(&mut mem, &[[0x21, COPY, 0, 0, 0], [7, 2 << 24 | 5, 1, 0xC, 12 * 64]]);
+        sound.receive(&mut mem, LIST);
+        steps(&mut sound, &mut mem, 3);
+        assert_eq!((mem.read8(COPY + 0x548 + 5 * 0x24), mem.read8(COPY + 0x548 + 5 * 0x24 + 1)), (0, 0xFF));
+        assert!(before.abs_diff(sound.voices[4].setting.period * 2) <= 2);
+        assert!(sound.missing().is_empty());
     }
 
     /// The game reuses the memory of a wave: the note ends, the music goes on.

@@ -106,6 +106,13 @@ impl Vram {
         }
     }
 
+    /// Where a place of an area is in `Plain`. None if there is no bank, or
+    /// more than one.
+    pub fn plain(&self, area : Area, offset : usize) -> Option<usize> {
+        let page = self.only[area as usize * PAGES + offset / PAGE];
+        (page != NOT_ONE).then_some(page + offset % PAGE)
+    }
+
     pub fn write<const N : usize>(&mut self, area : Area, offset : usize, value : [u8; N]) {
         for page in &self.pages[area as usize * PAGES + offset / PAGE] {
             let at = page + offset % PAGE;
@@ -182,6 +189,7 @@ mod tests {
         assert_eq!(vram.read(BackgroundPaletteA, 0x2000), [2]);
         assert_eq!(vram.read(TexturePalette, 0x1_4000), [3]);
         assert_eq!(vram.read(BackgroundB, 0x4000), [4]);
+        assert_eq!([0x5_0000, 0].map(|at| vram.plain(BackgroundA, at)), [Some(0x1_0000), None]);
         assert_eq!(vram.read(Plain, 0x1_0000), [0]);
     }
 

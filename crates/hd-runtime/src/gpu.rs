@@ -1,17 +1,24 @@
 //! Draws the scenes of the 3D engine with the graphics card. `raster` does the
 //! same without one and explains the rules. Source of the calls:
 //! docs.rs/wgpu.
+//!
+//! Every scene is drawn twice. The small picture has the size of the screen
+//! and is what the DS would show; the game gets this one. The large picture is
+//! only for the window: with exact corners and smooth edges.
 
 use crate::geometry::{Corner, Polygon, Scene};
 use crate::io::Io;
+use crate::origin::{Origins, PICTURES};
 use crate::raster::{self, PART_BITS, Pixel};
 use crate::video::{HEIGHT, WIDTH};
 use crate::vram::{Area, Vram};
+use std::sync::{Arc, Mutex};
 use wgpu::*;
 
 /// Colors from 0 to 63, with room for the parts that mixing leaves.
 const COLORS : TextureFormat = TextureFormat::Rgba16Float;
 const COLOR_SIZE : usize = 8;
+const LARGE_COLORS : TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTHS : TextureFormat = TextureFormat::Depth24PlusStencil8;
 /// Textures, then their palettes.
 const TEXTURE_SIZE : usize = 0x8_0000;
@@ -27,21 +34,52 @@ enum Kind {
     Translucent { id : u32, hides : bool },
 }
 
+/// Corners of the largest polygon: a rectangle that is cut on all six sides of
+/// the view.
+const MOST_CORNERS : u32 = 10;
+/// Pixels are divided into so many parts for smooth edges.
+const SAMPLES : u32 = 4;
+
+/// What the window and the painter tell each other.
+#[derive(Default)]
+pub struct Large {
+    /// How many times larger than the screen of the DS the pictures should be.
+    /// 0 for no large pictures.
+    pub scale : u32,
+    /// The large pictures, by their number in `Origins`.
+    pub pictures : Option<Texture>,
+}
+
+/// One size of the pictures.
+struct Drawing {
+    solid : RenderPipeline,
+    /// By whether the pixels hide what comes later.
+    translucent : [RenderPipeline; 2],
+    corners : u32,
+    /// The largest value of a color.
+    white : f64,
+}
+
 pub struct Painter {
     device : Device,
     queue : Queue,
     layout : BindGroupLayout,
-    solid : RenderPipeline,
-    /// By whether the pixels hide what comes later.
-    translucent : [RenderPipeline; 2],
+    small : Drawing,
+    large : Drawing,
     colors : Texture,
     depths : Texture,
+    /// Colors and depths of the large picture, before the parts of its pixels
+    /// are put together.
+    large_targets : Option<[Texture; 2]>,
+    shared : Arc<Mutex<Large>>,
     settings : Buffer,
     memory : Buffer,
     /// Polygons and their corners; replaced when a scene has more.
     lists : [Buffer; 2],
     /// Brings the picture back from the graphics card.
     picture : Buffer,
+    /// What draws the small picture.
+    submission : Option<SubmissionIndex>,
     bytes : Vec<u8>,
 }
 
@@ -60,49 +98,57 @@ pub fn missing(io : &Io, scene : &Scene) -> Option<&'static str> {
     None
 }
 
-impl Painter {
-    pub fn new() -> Result<Painter, String> {
-        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
-        // Next to the processor, so that the picture has a short way back
-        let options = RequestAdapterOptions { power_preference : PowerPreference::LowPower, ..Default::default() };
-        let adapter = pollster::block_on(instance.request_adapter(&options)).map_err(|e| e.to_string())?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&DeviceDescriptor::default())).map_err(|e| e.to_string())?;
+/// Opens the graphics card, for a window if there is one.
+pub fn open(instance : &Instance, surface : Option<&Surface>) -> Result<(Adapter, Device, Queue), String> {
+    // Of two graphics cards the one next to the processor: the small picture
+    // has a short way back. The NVIDIA driver also needs more than 20 seconds to
+    // prepare the shader of the small picture
+    let options = RequestAdapterOptions {
+        power_preference : PowerPreference::LowPower,
+        compatible_surface : surface,
+        ..Default::default()
+    };
+    let adapter = pollster::block_on(instance.request_adapter(&options)).map_err(|e| e.to_string())?;
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&DeviceDescriptor::default())).map_err(|e| e.to_string())?;
+    Ok((adapter, device, queue))
+}
 
-        let texture = |format, usage| {
-            device.create_texture(&TextureDescriptor {
-                label : None,
-                size : Extent3d { width : WIDTH as u32, height : HEIGHT as u32, depth_or_array_layers : 1 },
-                mip_level_count : 1,
-                sample_count : 1,
-                dimension : TextureDimension::D2,
-                format,
-                usage : TextureUsages::RENDER_ATTACHMENT | usage,
-                view_formats : &[],
-                texture_binding_view_dimension : None,
-            })
-        };
+impl Painter {
+    pub fn new(device : Device, queue : Queue, shared : Arc<Mutex<Large>>) -> Painter {
         let layout = layout(&device);
         let shader = device.create_shader_module(include_wgsl!("gpu.wgsl"));
-        let pipeline = |kind| pipeline(&device, &layout, &shader, kind);
-        Ok(Painter {
-            solid : pipeline(Kind::Solid),
-            translucent : [false, true].map(|hides| pipeline(Kind::Translucent { id : 0, hides })),
-            colors : texture(COLORS, TextureUsages::COPY_SRC),
-            depths : texture(DEPTHS, TextureUsages::empty()),
+        let drawing = |large : bool| {
+            let pipeline = |kind| pipeline(&device, &layout, &shader, kind, large);
+            Drawing {
+                solid : pipeline(Kind::Solid),
+                translucent : [false, true].map(|hides| pipeline(Kind::Translucent { id : 0, hides })),
+                corners : if large { MOST_CORNERS } else { 4 },
+                white : if large { 63.0 } else { 1.0 },
+            }
+        };
+        Painter {
+            small : drawing(false),
+            large : drawing(true),
+            colors : target(&device, COLORS, 1, 1, 1, TextureUsages::COPY_SRC),
+            depths : target(&device, DEPTHS, 1, 1, 1, TextureUsages::empty()),
+            large_targets : None,
+            shared,
             settings : buffer(&device, 32, BufferUsages::UNIFORM),
             memory : buffer(&device, MEMORY_SIZE, BufferUsages::STORAGE),
             lists : [0; 2].map(|_| buffer(&device, 0x1_0000, BufferUsages::STORAGE)),
             picture : buffer(&device, WIDTH * HEIGHT * COLOR_SIZE, BufferUsages::MAP_READ),
+            submission : None,
             bytes : vec![0; MEMORY_SIZE],
             layout,
             device,
             queue,
-        })
+        }
     }
 
-    /// The same as `raster::draw`, if nothing is `missing`.
-    pub fn draw(&mut self, io : &Io, vram : &Vram, scene : &Scene) -> Result<Vec<Pixel>, String> {
+    /// Begins to draw the same as `raster::draw`, if nothing is `missing`. The
+    /// large picture gets a number in `origins`.
+    pub fn start(&mut self, io : &Io, vram : &Vram, scene : &Scene, origins : &mut Origins) {
         let mut lists = Lists::default();
         let (solid, translucent) = raster::in_order(scene);
         solid.into_iter().for_each(|polygon| lists.add(polygon, false));
@@ -110,7 +156,8 @@ impl Painter {
         self.load(io, vram, scene, &lists);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.paint(io, &mut encoder, &lists.steps);
+        let [colors, depths] = [&self.colors, &self.depths].map(|texture| texture.create_view(&Default::default()));
+        self.paint(io, &mut encoder, &lists.steps, &self.small, [&colors, &depths], None);
         let target = TexelCopyBufferInfo {
             buffer : &self.picture,
             layout : TexelCopyBufferLayout {
@@ -120,8 +167,41 @@ impl Painter {
             },
         };
         encoder.copy_texture_to_buffer(self.colors.as_image_copy(), target, self.colors.size());
+        self.submission = self.queue.submit([encoder.finish()]);
+        // Its distances would need a different depth for each pixel
+        if !scene.depth_is_w {
+            self.draw_large(io, &lists.steps, origins);
+        }
+    }
+
+    fn draw_large(&mut self, io : &Io, steps : &[(Kind, u32, u32)], origins : &mut Origins) {
+        let mut shared = self.shared.lock().unwrap();
+        let scale = shared.scale;
+        if scale == 0 {
+            return;
+        }
+        let pictures = match &shared.pictures {
+            Some(pictures) if pictures.width() == WIDTH as u32 * scale => pictures.clone(),
+            _ => {
+                origins.clear();
+                let target = |format, layers, samples, usage| target(&self.device, format, scale, layers, samples, usage);
+                self.large_targets = Some([LARGE_COLORS, DEPTHS].map(|format| target(format, 1, SAMPLES, TextureUsages::empty())));
+                let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC;
+                shared.pictures.insert(target(LARGE_COLORS, PICTURES as u32, 1, usage)).clone()
+            }
+        };
+        drop(shared);
+        let Some(targets) = &self.large_targets else { return };
+        let [colors, depths] = targets.each_ref().map(|texture| texture.create_view(&Default::default()));
+        let picture = pictures.create_view(&TextureViewDescriptor {
+            dimension : Some(TextureViewDimension::D2),
+            base_array_layer : origins.new_picture() as u32,
+            array_layer_count : Some(1),
+            ..Default::default()
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.paint(io, &mut encoder, steps, &self.large, [&colors, &depths], Some(&picture));
         self.queue.submit([encoder.finish()]);
-        self.fetch()
     }
 
     /// Sends everything that the shader reads.
@@ -148,11 +228,19 @@ impl Painter {
         }
     }
 
-    fn paint(&self, io : &Io, encoder : &mut CommandEncoder, steps : &[(Kind, u32, u32)]) {
+    /// Draws into `colors`, and from there with smooth edges into `smooth`.
+    fn paint(
+        &self,
+        io : &Io,
+        encoder : &mut CommandEncoder,
+        steps : &[(Kind, u32, u32)],
+        drawing : &Drawing,
+        [colors, depths] : [&TextureView; 2],
+        smooth : Option<&TextureView>,
+    ) {
         let empty = raster::background(io);
         let part = (empty.alpha + 1) as f64 / 32.0;
-        let [r, g, b] = empty.color.map(|value| value as f64);
-        let [colors, depths] = [&self.colors, &self.depths].map(|texture| texture.create_view(&Default::default()));
+        let [r, g, b] = empty.color.map(|value| value as f64 / drawing.white);
         let buffers = [&self.settings, &self.lists[0], &self.lists[1], &self.memory];
         let entry = |n : usize| BindGroupEntry { binding : n as u32, resource : buffers[n].as_entire_binding() };
         let bindings = self.device.create_bind_group(&BindGroupDescriptor {
@@ -162,13 +250,16 @@ impl Painter {
         });
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments : &[Some(RenderPassColorAttachment {
-                view : &colors,
+                view : colors,
                 depth_slice : None,
-                resolve_target : None,
-                ops : Operations { load : LoadOp::Clear(Color { r, g, b, a : part }), store : StoreOp::Store },
+                resolve_target : smooth,
+                ops : Operations {
+                    load : LoadOp::Clear(Color { r, g, b, a : part }),
+                    store : if smooth.is_some() { StoreOp::Discard } else { StoreOp::Store },
+                },
             })],
             depth_stencil_attachment : Some(RenderPassDepthStencilAttachment {
-                view : &depths,
+                view : depths,
                 depth_ops : Some(Operations { load : LoadOp::Clear(empty.depth as f32 / 0xFF_FFFF as f32), store : StoreOp::Discard }),
                 stencil_ops : Some(Operations { load : LoadOp::Clear(0), store : StoreOp::Discard }),
             }),
@@ -178,23 +269,23 @@ impl Painter {
         for &(kind, start, end) in steps {
             // The stencil keeps the ID of the last translucent polygon, plus one
             let (pipeline, mark) = match kind {
-                Kind::Solid => (&self.solid, 0),
-                Kind::Translucent { id, hides } => (&self.translucent[hides as usize], id + 1),
+                Kind::Solid => (&drawing.solid, 0),
+                Kind::Translucent { id, hides } => (&drawing.translucent[hides as usize], id + 1),
             };
             pass.set_pipeline(pipeline);
             pass.set_stencil_reference(mark);
-            pass.draw(0..4, start..end);
+            pass.draw(0..drawing.corners, start..end);
         }
     }
 
-    /// Waits for the finished picture.
-    fn fetch(&self) -> Result<Vec<Pixel>, String> {
+    /// Waits for the small picture. The large one may still be drawn.
+    pub fn finish(&mut self) -> Result<Vec<Pixel>, String> {
         let lost = "ekran kartı resmi vermedi";
         let (tell, answer) = std::sync::mpsc::channel();
         self.picture.map_async(MapMode::Read, .., move |result| {
             let _ = tell.send(result);
         });
-        self.device.poll(PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        self.device.poll(PollType::Wait { submission_index : self.submission.take(), timeout : None }).map_err(|e| e.to_string())?;
         answer.recv().map_err(|_| lost)?.map_err(|e| e.to_string())?;
         let pixels = {
             let picture = self.picture.get_mapped_range(..).map_err(|e| e.to_string())?;
@@ -237,10 +328,11 @@ impl Lists {
     }
 
     fn shape(&mut self, polygon : &Polygon, corners : &[Corner], is_line : bool, translucent : bool) {
-        let first = self.corners.len() / 9;
+        let first = self.corners.len() / 11;
         for corner in corners {
             let place = [corner.x << PART_BITS, corner.y, corner.depth, corner.w];
             self.corners.extend(place.into_iter().chain(corner.values).map(|value| value as i32 as u32));
+            self.corners.extend(corner.exact.map(f32::to_bits));
         }
         let range = |of : fn(&Corner) -> i64, limit : usize| {
             let (least, most) = (corners.iter().map(of).min().unwrap(), corners.iter().map(of).max().unwrap());
@@ -289,6 +381,21 @@ fn buffer(device : &Device, size : usize, usage : BufferUsages) -> Buffer {
     device.create_buffer(&BufferDescriptor { label : None, size : size as u64, usage, mapped_at_creation : false })
 }
 
+/// `layers` pictures to draw into, each `scale` times as large as the screen.
+fn target(device : &Device, format : TextureFormat, scale : u32, layers : u32, samples : u32, usage : TextureUsages) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label : None,
+        size : Extent3d { width : WIDTH as u32 * scale, height : HEIGHT as u32 * scale, depth_or_array_layers : layers },
+        mip_level_count : 1,
+        sample_count : samples,
+        dimension : TextureDimension::D2,
+        format,
+        usage : TextureUsages::RENDER_ATTACHMENT | usage,
+        view_formats : &[],
+        texture_binding_view_dimension : None,
+    })
+}
+
 /// What the shader reads: the settings and three lists.
 fn layout(device : &Device) -> BindGroupLayout {
     let entry = |binding : u32| BindGroupLayoutEntry {
@@ -304,17 +411,17 @@ fn layout(device : &Device) -> BindGroupLayout {
     device.create_bind_group_layout(&BindGroupLayoutDescriptor { label : None, entries : &[0, 1, 2, 3].map(entry) })
 }
 
-fn pipeline(device : &Device, layout : &BindGroupLayout, shader : &ShaderModule, kind : Kind) -> RenderPipeline {
+fn pipeline(device : &Device, layout : &BindGroupLayout, shader : &ShaderModule, kind : Kind, large : bool) -> RenderPipeline {
     // Polygons with the same ID shine through only once
-    let (entry_point, compare, blend, hides) = match kind {
-        Kind::Solid => ("solid", CompareFunction::Always, BlendState::REPLACE, true),
+    let (entry_points, compare, blend, hides) = match kind {
+        Kind::Solid => (["solid", "large_solid"], CompareFunction::Always, BlendState::REPLACE, true),
         Kind::Translucent { hides, .. } => {
             let mix = |src_factor, dst_factor, operation| BlendComponent { src_factor, dst_factor, operation };
             let blend = BlendState {
                 color : mix(BlendFactor::One, BlendFactor::OneMinusSrcAlpha, BlendOperation::Add),
                 alpha : mix(BlendFactor::One, BlendFactor::One, BlendOperation::Max),
             };
-            ("translucent", CompareFunction::NotEqual, blend, hides)
+            (["translucent", "large_translucent"], CompareFunction::NotEqual, blend, hides)
         }
     };
     let face = StencilFaceState { compare, pass_op : StencilOperation::Replace, ..StencilFaceState::IGNORE };
@@ -326,7 +433,12 @@ fn pipeline(device : &Device, layout : &BindGroupLayout, shader : &ShaderModule,
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label : None,
         layout : Some(&layout),
-        vertex : VertexState { module : shader, entry_point : None, compilation_options : Default::default(), buffers : &[] },
+        vertex : VertexState {
+            module : shader,
+            entry_point : Some(if large { "large_corner" } else { "corner" }),
+            compilation_options : Default::default(),
+            buffers : &[],
+        },
         primitive : PrimitiveState { topology : PrimitiveTopology::TriangleStrip, ..Default::default() },
         depth_stencil : Some(DepthStencilState {
             format : DEPTHS,
@@ -335,12 +447,12 @@ fn pipeline(device : &Device, layout : &BindGroupLayout, shader : &ShaderModule,
             stencil : StencilState { front : face, back : face, read_mask : 0xFF, write_mask : 0xFF },
             bias : Default::default(),
         }),
-        multisample : Default::default(),
+        multisample : MultisampleState { count : if large { SAMPLES } else { 1 }, ..Default::default() },
         fragment : Some(FragmentState {
             module : shader,
-            entry_point : Some(entry_point),
+            entry_point : Some(entry_points[large as usize]),
             compilation_options : Default::default(),
-            targets : &[Some(ColorTargetState { format : COLORS, blend : Some(blend), write_mask : ColorWrites::ALL })],
+            targets : &[Some(ColorTargetState { format : if large { LARGE_COLORS } else { COLORS }, blend : Some(blend), write_mask : ColorWrites::ALL })],
         }),
         multiview_mask : None,
         cache : None,
@@ -351,15 +463,95 @@ fn pipeline(device : &Device, layout : &BindGroupLayout, shader : &ShaderModule,
 pub mod tests {
     use super::*;
     use crate::Memory;
-    use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+    use std::sync::{LazyLock, MutexGuard, PoisonError};
 
     /// One for all tests, because it takes a while to start. None on a PC
     /// without a graphics card; the tests are skipped there.
     pub fn painter() -> MutexGuard<'static, Option<Painter>> {
         static PAINTER : LazyLock<Mutex<Option<Painter>>> = LazyLock::new(|| {
-            Mutex::new(Painter::new().inspect_err(|e| eprintln!("ekran kartı yok, atlandı: {e}")).ok())
+            let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+            let card = open(&instance, None).inspect_err(|e| eprintln!("ekran kartı yok, atlandı: {e}")).ok();
+            Mutex::new(card.map(|(_, device, queue)| Painter::new(device, queue, Default::default())))
         });
         PAINTER.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl Painter {
+        pub fn draw(&mut self, mem : &Memory, scene : &Scene, origins : &mut Origins) -> Vec<Pixel> {
+            self.start(&mem.io, &mem.vram, scene, origins);
+            self.finish().unwrap()
+        }
+    }
+
+    /// The large picture shows the same as the small one: where all corners are
+    /// on whole pixels, each pixel is a square of the same color. A slanted
+    /// edge is smooth and lies where the numbers say.
+    #[test]
+    fn large_picture() {
+        const SCALE : u32 = 3;
+        let mut painter = painter();
+        let Some(painter) = painter.as_mut() else { return };
+        let mut mem = Memory::default();
+        mem.write32(0x0400_0240, 0x8080);
+        (0..0x8000).step_by(4).for_each(|at| mem.write32(0x0680_0000 + at, (at + 1).wrapping_mul(0x9E37_79B1)));
+        mem.write32(0x0400_0240, 0x8B83);
+        mem.write16(raster::DISP3DCNT, 9);
+        mem.write32(0x0400_0350, 31 << 16);
+        mem.write32(0x0400_0354, 0x7FFF);
+        let polygon = |places : &[[i64; 2]], depth : i64, attributes : u32, texture : u32| Polygon {
+            corners : places.iter().map(|&[x, y]| Corner {
+                x, y, depth,
+                exact : [x as f32, y as f32],
+                w : 4096,
+                values : [63, 40, 63, (x - 20) * 16, (y - 10) * 16],
+            }).collect(),
+            thin : false, attributes, texture, palette : 0,
+        };
+        // Direct colors, 128x64 pixels, repeated
+        let square = |left : i64, depth, attributes| {
+            polygon(&[[left, 10], [left, 90], [left + 100, 90], [left + 100, 10]], depth, attributes, 7 << 26 | 3 << 16 | 4 << 20 | 3 << 23)
+        };
+        let scene = Scene {
+            polygons : vec![
+                square(20, 5000, 31 << 16),
+                square(70, 4000, 15 << 16),
+                polygon(&[[0, 100], [0, 190], [90, 190]], 100, 31 << 16, 0),
+            ],
+            ..Scene::default()
+        };
+        let mut origins = Origins::default();
+        painter.shared.lock().unwrap().scale = SCALE;
+        let small = painter.draw(&mem, &scene, &mut origins);
+        let pictures = std::mem::take(&mut *painter.shared.lock().unwrap()).pictures.unwrap();
+        let large = colors(painter, &pictures, origins.scene(0, 0).parts[0].0 >> 16 & 7);
+        let width = WIDTH * SCALE as usize;
+        for (at, color) in large.iter().enumerate().take(95 * SCALE as usize * width) {
+            let pixel = small[at / width / SCALE as usize * WIDTH + at % width / SCALE as usize];
+            let wanted = pixel.color.map(|c| c as f32 * 255.0 / 63.0);
+            assert!((0..3).all(|n| (wanted[n] - color[n] as f32).abs() < 5.0), "{at}: {wanted:?} {color:?}");
+        }
+        // The edge goes from (0, 100) to (90, 190), so in every row one pixel is
+        // cut in half
+        for row in 0..90 * SCALE as usize {
+            let row_of = &large[(100 * SCALE as usize + row) * width..][..width];
+            let reds = [row_of[row.saturating_sub(1)][0], row_of[row][0], row_of[row + 1][0]];
+            assert!(reds[2] == 0 && (60..200).contains(&reds[1]) && (row == 0 || reds[0] == 255), "{row}: {reds:?}");
+        }
+    }
+
+    /// One of the large pictures.
+    fn colors(painter : &Painter, pictures : &Texture, number : u32) -> Vec<[u8; 4]> {
+        let (width, height) = (pictures.width(), pictures.height());
+        let target = buffer(&painter.device, (width * height * 4) as usize, BufferUsages::MAP_READ);
+        let mut source = pictures.as_image_copy();
+        source.origin.z = number;
+        let layout = TexelCopyBufferLayout { offset : 0, bytes_per_row : Some(width * 4), rows_per_image : None };
+        let mut encoder = painter.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(source, TexelCopyBufferInfo { buffer : &target, layout }, Extent3d { width, height, depth_or_array_layers : 1 });
+        painter.queue.submit([encoder.finish()]);
+        target.map_async(MapMode::Read, .., |result| result.unwrap());
+        painter.device.poll(PollType::wait_indefinitely()).unwrap();
+        target.get_mapped_range(..).unwrap().as_chunks::<4>().0.to_vec()
     }
 
     /// Half floats: 1, 63, 1/32 and 0.
@@ -408,6 +600,7 @@ pub mod tests {
                 let corners : Vec<Corner> = (0..3 + random(3)).map(|_| Corner {
                     x : random(257) as i64,
                     y : random(193) as i64,
+                    exact : [0.0; 2],
                     depth : random(0x7FFF) as i64 * 0x200,
                     w : if flat { w } else { 1 + random(0xFF_FFFF) as i64 },
                     values : [64, 64, 64, 4096, 4096].map(|end| random(end) as i64),
@@ -421,7 +614,7 @@ pub mod tests {
             });
             let scene = Scene { polygons : polygons.collect(), manual_order : random(2) == 0, depth_is_w : random(4) == 0 };
             let wanted = raster::draw(&mem.io, &mem.vram, &scene);
-            let found = painter.draw(&mem.io, &mem.vram, &scene).unwrap();
+            let found = painter.draw(&mem, &scene, &mut Origins::default());
             for (a, b) in wanted.iter().zip(&found) {
                 let colors = a.color.iter().zip(b.color).map(|(a, b)| a.abs_diff(b));
                 let difference = colors.max().unwrap().max(a.alpha.abs_diff(b.alpha));

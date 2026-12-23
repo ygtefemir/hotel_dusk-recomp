@@ -2,11 +2,14 @@
 //! conversation with the ARM9 is played here.
 
 mod clock;
+mod microphone;
+mod power;
 pub mod save;
 mod sound;
 mod touch;
 
 use crate::Memory;
+use crate::video::HEIGHT;
 use std::collections::{BTreeSet, VecDeque};
 pub use sound::{SAMPLE_RATE, SoundOutput};
 pub use touch::show_buttons;
@@ -15,9 +18,18 @@ pub use touch::show_buttons;
 /// the function at 0x020c77f4.
 const LISTENING : u32 = 0x027F_FF8C;
 
+/// Pictures so far. The ARM7 counts them (0x02383d0c), and the game waits for
+/// it where it takes no interrupts itself.
+const PICTURES : u32 = 0x027F_FC3C;
+const VCOUNT : u32 = 0x0400_0006;
+
 /// Where the start-up count begins. The game (0x020c7888) needs at least five
 /// changes and then a 0; what the real ARM7 sends was not checked.
 const FIRST_COUNT : u16 = 8;
+
+/// Mark the first and the last message of a request or an answer.
+const FIRST : u32 = 1 << 25;
+const LAST : u32 = 1 << 24;
 
 #[derive(Default)]
 pub struct Arm7 {
@@ -28,6 +40,8 @@ pub struct Arm7 {
     /// Taken out while it works.
     sound : Option<Box<sound::Sound>>,
     pub save : save::Save,
+    pub power : power::Power,
+    microphone : microphone::Microphone,
     /// What was already reported.
     seen : BTreeSet<String>,
 }
@@ -44,7 +58,17 @@ pub fn run(mem : &mut Memory) {
     if mem.arm7.count != Some(0) {
         return start_up(mem);
     }
-    with_sound(mem, |sound, mem| sound.next_line(mem));
+    let wakes = mem.arm7.power.wake(mem.video.input.lid_closed);
+    mem.arm7.answers.extend(wakes.map(|data| data << 6 | power::CHANNEL));
+    if !mem.arm7.power.is_asleep() {
+        if mem.read16(VCOUNT) as usize == HEIGHT {
+            let count = mem.read32(PICTURES);
+            mem.write32(PICTURES, count.wrapping_add(1));
+        }
+        with_sound(mem, |sound, mem| sound.next_line(mem));
+        let full = microphone::next_line(mem);
+        mem.arm7.answers.extend(full.map(|data| data << 6 | microphone::CHANNEL));
+    }
     loop {
         // New requests have to wait until the game has room for the answers
         while let Some(&answer) = mem.arm7.answers.front() {
@@ -85,6 +109,27 @@ enum Reply {
     Unknown,
 }
 
+/// Some requests are longer than a message. Each has 16 bits of them, and in
+/// bits 16-19 where they belong.
+#[derive(Default)]
+struct Parts([u16; 16]);
+
+impl Parts {
+    /// The whole request, when its last message is there.
+    fn receive(&mut self, data : u32) -> Option<[u16; 16]> {
+        if data & FIRST != 0 {
+            self.0 = [0; 16];
+        }
+        self.0[(data >> 16 & 0xF) as usize] = data as u16;
+        (data & LAST != 0).then_some(self.0)
+    }
+}
+
+/// The answer to a command, which says how it went.
+fn result(command : u16, value : u32) -> Reply {
+    Reply::Send(LAST | (command as u32) << 8 | value)
+}
+
 /// Bits 0-4 of a message are the channel and bits 6-31 data, as the game builds
 /// it at 0x020c7740. Bit 5 is a flag: for the clock it marks an error, while
 /// everything about the save chip has it set.
@@ -97,6 +142,8 @@ fn handle(mem : &mut Memory, message : u32) {
         }
         (clock::CHANNEL, 0) => clock::answer(mem, data, chrono::Local::now().naive_local()),
         (touch::CHANNEL, 0) => touch::answer(mem, data),
+        (power::CHANNEL, 0) => power::answer(mem, data),
+        (microphone::CHANNEL, 0) => microphone::answer(mem, data),
         (save::CHANNEL, 1) => save::answer(mem, data),
         _ => Reply::Unknown,
     };

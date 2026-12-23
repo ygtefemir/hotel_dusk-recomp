@@ -5,8 +5,10 @@
 //! the left page and the touch screen the right one.
 
 use crate::screen::{Place, Screen};
-use hd_runtime::video::{HEIGHT, Input, Output, Pen, WIDTH};
+use hd_runtime::gpu::Painter;
+use hd_runtime::video::{HEIGHT, Input, Output, Pen, Screens, Shown, WIDTH};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -42,9 +44,10 @@ fn console_pixel(x : usize, y : usize) -> Option<(usize, usize, usize)> {
 }
 
 /// Both screens as the two pages of a book.
-fn book(screens : &[Vec<u32>; 2]) -> Vec<u32> {
+fn book(screens : &Screens) -> Vec<Shown> {
+    let gap = Shown { color : GAP_COLOR, ..Shown::default() };
     let pixels = (0..BOOK_HEIGHT).flat_map(|y| (0..BOOK_WIDTH).map(move |x| console_pixel(x, y)));
-    pixels.map(|pixel| pixel.map_or(GAP_COLOR, |(screen, x, y)| screens[screen][y * WIDTH + x])).collect()
+    pixels.map(|pixel| pixel.map_or(gap, |(screen, x, y)| screens[screen][y * WIDTH + x])).collect()
 }
 
 /// What the pen does if the mouse button is pressed at this place.
@@ -74,10 +77,15 @@ const KEYS : [(KeyCode, u16); 13] = [
     (KeyCode::KeyA, 1 << 11),        // Y
 ];
 
+/// Keeps the console closed while it is held. Some puzzles want that.
+const LID : KeyCode = KeyCode::Space;
+/// Blows into the microphone.
+const BLOW : KeyCode = KeyCode::KeyM;
+
 /// Shared by the window and the game, which run in threads of their own.
 struct Shared {
     /// A finished picture that is not in the window yet.
-    picture : Option<Vec<u32>>,
+    screens : Option<Screens>,
     input : Input,
 }
 
@@ -96,37 +104,58 @@ impl Drop for End {
     }
 }
 
-/// Opens the window and runs `game` with the output for its pictures. Ends
-/// the program when the window is closed.
-pub fn run(game : impl FnOnce(Output) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+/// Opens the window and runs `game` with the output for its pictures and the
+/// painter for its 3D scenes. Ends the program when the window is closed.
+pub fn run(game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static) -> Result<(), String> {
     let events = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
-    let shared = Arc::new(Mutex::new(Shared { picture : None, input : Input::default() }));
+    let shared = Arc::new(Mutex::new(Shared { screens : None, input : Input::default() }));
     let (proxy, end) = (events.create_proxy(), End(events.create_proxy()));
     let output = output(shared.clone(), move || {
         let _ = proxy.send_event(Event::Picture);
     });
-    let game = std::thread::spawn(move || {
-        let _end = end;
-        game(output)
-    });
+    let start = move |painter| {
+        std::thread::spawn(move || {
+            let _end = end;
+            game(output, painter)
+        })
+    };
 
-    let mut book = Book { shared, open : None, mouse : None, held : false, buttons : 0, result : Ok(()), ended : false };
+    let mut book = Book {
+        shared,
+        start : Some(Box::new(start)),
+        game : None,
+        open : None,
+        mouse : None,
+        held : false,
+        buttons : 0,
+        lid_closed : false,
+        blowing : false,
+        result : Ok(()),
+        ended : false,
+    };
     events.run_app(&mut book).map_err(|e| e.to_string())?;
     book.result?;
-    if book.ended {
+    if let Some(game) = book.game.filter(|_| book.ended) {
         return game.join().unwrap_or_else(|_| Err("oyun durdu".into()));
     }
     std::process::exit(0) // the game never ends by itself
 }
 
+type Game = JoinHandle<Result<(), String>>;
+
 /// The window and what the player does in it.
 struct Book {
     shared : Arc<Mutex<Shared>>,
+    /// Starts the game, as soon as the window is open.
+    start : Option<Box<dyn FnOnce(Painter) -> Game>>,
+    game : Option<Game>,
     open : Option<(Arc<Window>, Screen)>,
     /// In pixels of the window.
     mouse : Option<PhysicalPosition<f64>>,
     held : bool,
     buttons : u16,
+    lid_closed : bool,
+    blowing : bool,
     result : Result<(), String>,
     ended : bool,
 }
@@ -135,7 +164,10 @@ impl ApplicationHandler<Event> for Book {
     /// Comes once, when the program may open windows.
     fn resumed(&mut self, events : &ActiveEventLoop) {
         match open(events) {
-            Ok(open) => self.open = Some(open),
+            Ok((window, screen, painter)) => {
+                self.open = Some((window, screen));
+                self.game = self.start.take().map(|start| start(painter));
+            }
             Err(error) => self.stop(events, Err(format!("pencere açılamadı: {error}"))),
         }
     }
@@ -159,8 +191,9 @@ impl ApplicationHandler<Event> for Book {
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                let picture = self.shared.lock().unwrap().picture.take();
-                picture.iter().for_each(|picture| screen.load(picture));
+                // Turning the pages takes a while; the game does not wait for it
+                let screens = self.shared.lock().unwrap().screens.take();
+                screens.iter().for_each(|screens| screen.load(&book(screens)));
                 if let Err(error) = screen.show() {
                     self.stop(events, Err(error));
                 }
@@ -174,20 +207,28 @@ impl ApplicationHandler<Event> for Book {
                 self.held = matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let key = KEYS.iter().find(|(key, _)| event.physical_key == PhysicalKey::Code(*key));
-                if let Some((_, button)) = key {
-                    self.buttons = if event.state.is_pressed() { self.buttons | button } else { self.buttons & !button };
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                let pressed = event.state.is_pressed();
+                match code {
+                    LID => self.lid_closed = pressed,
+                    BLOW => self.blowing = pressed,
+                    _ => {
+                        let Some((_, button)) = KEYS.iter().find(|(key, _)| *key == code) else { return };
+                        self.buttons = if pressed { self.buttons | button } else { self.buttons & !button };
+                    }
                 }
             }
             // Other windows get to know when the keys go up
-            WindowEvent::Focused(false) => (self.held, self.buttons) = (false, 0),
+            WindowEvent::Focused(false) => {
+                (self.held, self.buttons, self.lid_closed, self.blowing) = (false, 0, false, false);
+            }
             _ => return,
         }
         let pen = self.mouse.filter(|_| self.held).and_then(|mouse| {
             let (x, y) = in_book(mouse, screen.place());
             pen(x, y)
         });
-        self.shared.lock().unwrap().input = Input { pen, buttons : self.buttons };
+        self.shared.lock().unwrap().input = Input { pen, buttons : self.buttons, lid_closed : self.lid_closed, blowing : self.blowing };
     }
 }
 
@@ -200,7 +241,7 @@ impl Book {
 
 /// Opens the window in the middle of the monitor, as large as four fifths of
 /// it.
-fn open(events : &ActiveEventLoop) -> Result<(Arc<Window>, Screen), String> {
+fn open(events : &ActiveEventLoop) -> Result<(Arc<Window>, Screen, Painter), String> {
     let book = (BOOK_WIDTH as u32, BOOK_HEIGHT as u32);
     let monitor = events.primary_monitor().or_else(|| events.available_monitors().next()).ok_or("monitör yok")?;
     let room = monitor.size();
@@ -218,11 +259,11 @@ fn open(events : &ActiveEventLoop) -> Result<(Arc<Window>, Screen), String> {
         middle(corner.x, room.width, size.width),
         middle(corner.y, room.height, size.height),
     ));
-    let screen = Screen::new(window.clone(), book)?;
+    let (screen, painter) = Screen::new(window.clone(), book)?;
     // Black until the first picture is there
     screen.show()?;
     window.set_visible(true);
-    Ok((window, screen))
+    Ok((window, screen, painter))
 }
 
 /// The place in the book for one in the window.
@@ -235,16 +276,16 @@ fn in_book(at : PhysicalPosition<f64>, place : Place) -> (f32, f32) {
 fn output(shared : Arc<Mutex<Shared>>, tell : impl Fn() + Send + 'static) -> Output {
     let mut next = Instant::now();
     Box::new(move |screens| {
-        let picture = book(screens);
         next += FRAME_TIME;
         let now = Instant::now();
         if now > next + MAX_LATE {
             next = now;
         }
         std::thread::sleep(next.saturating_duration_since(now));
+        let screens = screens.clone();
         let input = {
             let mut shared = shared.lock().unwrap();
-            shared.picture = Some(picture);
+            shared.screens = Some(screens);
             shared.input
         };
         tell();
@@ -265,7 +306,7 @@ pub fn save_picture(path : String, frame : u32) -> Output {
 }
 
 /// The simplest kind of BMP file: 32 bits per pixel, first line at the top.
-fn bmp(picture : &[u32]) -> Vec<u8> {
+fn bmp(picture : &[Shown]) -> Vec<u8> {
     const HEADERS : u32 = 54;
     let size = picture.len() as u32 * 4;
     let mut file = b"BM".to_vec();
@@ -273,7 +314,7 @@ fn bmp(picture : &[u32]) -> Vec<u8> {
     // File header, then BITMAPINFOHEADER; a negative height means top to bottom
     let sizes = [HEADERS + size, 0, HEADERS, 40, BOOK_WIDTH as u32, (BOOK_HEIGHT as u32).wrapping_neg()];
     sizes.into_iter().chain([32 << 16 | 1, 0, size, 0, 0, 0, 0]).for_each(&mut put);
-    picture.iter().copied().for_each(put);
+    picture.iter().map(|pixel| pixel.color).for_each(put);
     file
 }
 
@@ -281,19 +322,23 @@ fn bmp(picture : &[u32]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn shown(color : u32) -> Shown {
+        Shown { color, ..Shown::default() }
+    }
+
     /// The pen lands on the pixel that is drawn under the mouse, and only on
     /// the right page.
     #[test]
     fn pen_matches_the_picture() {
-        let screen = |n : u32| (0..(WIDTH * HEIGHT) as u32).map(|at| n << 16 | at).collect::<Vec<_>>();
+        let screen = |n : u32| (0..(WIDTH * HEIGHT) as u32).map(|at| shown(n << 16 | at)).collect::<Vec<_>>();
         let picture = book(&[screen(0), screen(1)]);
         let right = PAGE_WIDTH + GAP;
         for (x, y) in [(right, 0), (BOOK_WIDTH - 1, 255), (right + 58, 100)] {
             let (pen_x, pen_y) = pen(x as f32 + 0.5, y as f32 + 0.5).unwrap();
-            assert_eq!(picture[y * BOOK_WIDTH + x], (1 << 16) + pen_y as u32 * 256 + pen_x as u32);
+            assert_eq!(picture[y * BOOK_WIDTH + x].color, (1 << 16) + pen_y as u32 * 256 + pen_x as u32);
         }
         // The top left corner of the console is at the bottom left of a page
-        assert_eq!((pen(right as f32, 255.0), picture[255 * BOOK_WIDTH]), (Some((0, 0)), 0));
+        assert_eq!((pen(right as f32, 255.0), picture[255 * BOOK_WIDTH].color), (Some((0, 0)), 0));
         let outside = [(right as f32 - 0.1, 10.0), (-1.0, 10.0), (BOOK_WIDTH as f32, 10.0), (right as f32 + 8.0, 256.0)];
         assert_eq!(outside.map(|(x, y)| pen(x, y)), [None; 4]);
     }
@@ -310,21 +355,21 @@ mod tests {
     /// The game waits for the speed of the console, and gets the input.
     #[test]
     fn output_keeps_the_speed() {
-        let input = Input { pen : Some((3, 4)), buttons : 5 };
-        let shared = Arc::new(Mutex::new(Shared { picture : None, input }));
+        let input = Input { pen : Some((3, 4)), buttons : 5, ..Input::default() };
+        let shared = Arc::new(Mutex::new(Shared { screens : None, input }));
         let mut output = output(shared.clone(), || ());
-        let screens = [vec![1; WIDTH * HEIGHT], vec![2; WIDTH * HEIGHT]];
+        let screens = [1, 2].map(|color| vec![shown(color); WIDTH * HEIGHT]);
         let start = Instant::now();
         assert!((0..6).all(|_| output(&screens) == input));
         assert!(start.elapsed() >= 5 * FRAME_TIME);
-        let picture = shared.lock().unwrap().picture.take().unwrap();
-        assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH + GAP]], [1, 2]);
+        let picture = book(&shared.lock().unwrap().screens.take().unwrap());
+        assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH + GAP]], [1, 2].map(shown));
     }
 
     /// The size fields of the file are right.
     #[test]
     fn bmp_size() {
-        let file = bmp(&vec![0; BOOK_WIDTH * BOOK_HEIGHT]);
+        let file = bmp(&vec![shown(0); BOOK_WIDTH * BOOK_HEIGHT]);
         assert_eq!((file.len(), &file[2..6]), (54 + BOOK_WIDTH * BOOK_HEIGHT * 4, &(file.len() as u32).to_le_bytes()[..]));
     }
 }

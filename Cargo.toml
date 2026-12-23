@@ -15,3 +15,9 @@ hd-rom = { path = "crates/hd-rom" }
 # The translated code calls the runtime for every memory access
 [profile.dev.package.hd-runtime]
 opt-level = 2
+# In one piece, so that small functions can be inlined everywhere
+codegen-units = 1
+
+# Without this the graphics library needs two seconds to start
+[profile.dev.package."*"]
+opt-level = 2

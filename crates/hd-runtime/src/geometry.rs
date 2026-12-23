@@ -61,6 +61,9 @@ struct Vertex {
 pub struct Corner {
     pub x : i64,
     pub y : i64,
+    /// The same place before it was rounded down to a whole pixel, for large
+    /// pictures.
+    pub exact : [f32; 2],
     /// 0 is closest, 0xFFFFFF most distant.
     pub depth : i64,
     /// Distance from the camera, scaled to at most 24 bits.
@@ -512,9 +515,12 @@ impl Geometry {
             // how the DS calculates this
             false => (z + w) * 0x7FFF / (2 * w) * 0x200,
         };
+        let (across, down) = ((x + w) * (right - left + 1), (w - y) * (top - bottom + 1));
+        let exact = |way : i64, start : i64| (way as f64 / (2 * w) as f64 + start as f64) as f32;
         Corner {
-            x : (x + w) * (right - left + 1) / (2 * w) + left,
-            y : (w - y) * (top - bottom + 1) / (2 * w) + 191 - top,
+            x : across / (2 * w) + left,
+            y : down / (2 * w) + 191 - top,
+            exact : [exact(across, left), exact(down, 191 - top)],
             depth,
             w : (w >> shift).max(1),
             values : vertex.values.map(|value| value as i64),

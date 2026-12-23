@@ -41,12 +41,14 @@ fn main() -> ExitCode {
             let speaker = speaker::open().inspect_err(|e| eprintln!("ses açılamadı, oyun sessiz: {e}")).ok();
             let (speaker, _stream) = speaker.unzip();
             let sound = both(speaker, sound);
-            window::run(move |output| start(Path::new(&path), None, Some(output), sound))
+            window::run(move |output, painter| start(Path::new(&path), None, Some(output), Some(painter), sound))
         }
         // The run stops when the last frame begins to be shown
         Some(frames) => {
             let picture = args.get(2).cloned().map(|file| window::save_picture(file, frames.saturating_sub(1)));
-            start(Path::new(&path), Some(frames), picture, sound)
+            // Without a window the processor draws, so that every PC gives
+            // the same picture
+            start(Path::new(&path), Some(frames), picture, None, sound)
         }
     };
     match result {
@@ -74,10 +76,11 @@ fn start(
     path : &Path,
     frames : Option<u32>,
     output : Option<Output>,
+    painter : Option<Painter>,
     sound : Option<SoundOutput>,
 ) -> Result<(), String> {
     let rom = std::fs::read(path).map_err(|e| format!("{} okunamadı: {e}", path.display()))?;
-    boot(rom, Save::open(path.with_extension("sav"))?, frames, output, sound)
+    boot(rom, Save::open(path.with_extension("sav"))?, frames, output, painter, sound)
 }
 
 /// Fills memory the way the console does before it starts a game, then runs
@@ -87,6 +90,7 @@ fn boot(
     save : Save,
     frames : Option<u32>,
     output : Option<Output>,
+    painter : Option<Painter>,
     sound : Option<SoundOutput>,
 ) -> Result<(), String> {
     let header = hd_rom::init(&rom).ok_or("dosya header için çok kısa")?;
@@ -107,11 +111,7 @@ fn boot(
     mem.io.verbose = true;
     mem.io.frame_limit = frames;
     mem.video.output = output;
-    if frames.is_none() {
-        // Without a window the processor draws, so that every PC gives the
-        // same picture
-        mem.video.painter = Painter::new().inspect_err(|e| eprintln!("3D'yi işlemci çizecek, ekran kartı açılamadı: {e}")).ok();
-    }
+    mem.video.painter = painter;
     if let Some(sound) = sound {
         mem.arm7.set_sound_output(sound);
     }

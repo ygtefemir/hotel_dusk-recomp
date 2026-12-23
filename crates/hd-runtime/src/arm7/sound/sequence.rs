@@ -29,6 +29,10 @@ const VARIABLES : u32 = 0x20;
 const PLAYER_SIZE : u32 = 0x24;
 const COMMON_VARIABLES : u32 = 0x260;
 
+/// Where the track numbers of the players are in the copy of the driver's
+/// memory that the game can ask for.
+const TRACK_NUMBERS : u32 = 0x548;
+
 #[derive(Default)]
 struct Player {
     active : bool,
@@ -71,6 +75,8 @@ struct Track {
     bend_range : u8,
     transpose : i8,
     vibrato : u8,
+    /// Set by the game itself, in 64ths of a key.
+    extra_pitch : i16,
 }
 
 impl Track {
@@ -203,6 +209,30 @@ impl Sequencer {
             _ => return false,
         }
         true
+    }
+
+    /// Command 7 does the same with the tracks in `mask`.
+    pub fn set_tracks(&mut self, player : usize, mask : u32, offset : u32, value : u32, size : u32) -> bool {
+        if (offset, size) != (0xC, 2) {
+            return false;
+        }
+        for (n, track) in self.players[player].tracks.iter().enumerate() {
+            if let Some(track) = track && mask >> n & 1 != 0 {
+                self.tracks[*track].extra_pitch = value as i16;
+            }
+        }
+        true
+    }
+
+    /// Command 0x21 copies the whole memory of the driver to the game. This
+    /// game only looks up which tracks a player has (0x020c6fec).
+    pub fn show_tracks(&self, mem : &mut Memory, to : u32) {
+        for (player, state) in (0..).zip(&self.players) {
+            for (n, track) in (0..).zip(&state.tracks) {
+                let number = track.map_or(0xFF, |track| track as u32);
+                mem.write8(to + TRACK_NUMBERS + player * PLAYER_SIZE + n, number as u8);
+            }
+        }
     }
 
     /// Commands 0x1E to 0x20: the game is about to use this memory for
@@ -523,7 +553,7 @@ impl Sequencer {
         Shape {
             volume : volume.max(i16::MIN as i32) as i16,
             fade : player.fade,
-            pitch : ((track.bend as i32 * track.bend_range as i32 * 64) >> 7) as i16,
+            pitch : (track.extra_pitch as i32 + ((track.bend as i32 * track.bend_range as i32 * 64) >> 7)) as i16,
             pan : track.pan,
             vibrato : track.vibrato,
         }

@@ -222,6 +222,7 @@ impl Target<'_> {
         Corner {
             x : mix(a.x, b.x, at, length),
             y : mix(a.y, b.y, at, length),
+            exact : a.exact, // only for large pictures
             depth,
             w : mix(a.w, b.w, part, whole),
             values : std::array::from_fn(|n| mix(a.values[n], b.values[n], part, whole)),
@@ -255,7 +256,7 @@ impl Target<'_> {
         let mut values : [Steps; 5] = std::array::from_fn(|n| steps(left.values[n], right.values[n]));
         for x in columns {
             let values = values.each_mut().map(Steps::next);
-            self.pixel(polygon, at(x), &Corner { x, y, depth : depth.next(), w : left.w, values });
+            self.pixel(polygon, at(x), &Corner { x, y, depth : depth.next(), values, ..*left });
         }
     }
 
@@ -447,7 +448,7 @@ mod tests {
         mem.write32(CLEAR_COLOR, 31 << 16 | 0x2108);
         let scene = &mem.io.geometry.ready;
         assert_eq!(gpu::missing(&mem.io, scene), None);
-        let (left, right) = (draw(&mem.io, &mem.vram, scene), painter.draw(&mem.io, &mem.vram, scene).unwrap());
+        let (left, right) = (draw(&mem.io, &mem.vram, scene), painter.draw(mem, scene, &mut Default::default()));
         for (at, (left, right)) in left.iter().zip(&right).enumerate() {
             assert_eq!(left, right, "x {} y {}", at % WIDTH, at / WIDTH);
         }

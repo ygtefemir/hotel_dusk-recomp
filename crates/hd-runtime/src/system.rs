@@ -23,10 +23,17 @@ pub unsafe extern "C" fn tick(cpu : *mut Cpu, mem : *mut Memory) {
     }
 }
 
+/// While the console sleeps nothing runs, not even the ARM9: only the window
+/// goes on, which tells when the lid is open again.
 fn next_line(mem : &mut Memory) {
-    let line = mem.io.next_line();
-    video::line_started(mem, line);
-    arm7::run(mem);
+    loop {
+        let line = mem.io.next_line();
+        video::line_started(mem, line);
+        arm7::run(mem);
+        if !mem.arm7.power.is_asleep() {
+            break;
+        }
+    }
 }
 
 /// Stops the ARM9 until an interrupt is requested.

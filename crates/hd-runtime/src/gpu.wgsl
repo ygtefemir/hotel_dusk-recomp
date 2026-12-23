@@ -2,6 +2,9 @@
 // names are the same. There the program goes through the rows of a polygon,
 // here every pixel finds out by itself where its row begins and ends. That way
 // both pictures can be compared.
+//
+// The large pictures are drawn as usual instead: the graphics card itself finds
+// out which pixels are inside. See the end of this file.
 
 struct Settings {
     width : f32,
@@ -35,6 +38,9 @@ struct Corner {
     w : i32,
     // Red, green, blue and the place in the texture
     values : array<i32, 5>,
+    // The same place in pixels, not rounded
+    exact_x : f32,
+    exact_y : f32,
 }
 
 @group(0) @binding(0) var<uniform> settings : Settings;
@@ -347,4 +353,87 @@ fn translucent(place : Place) -> Result {
         discard;
     }
     return result(dot);
+}
+
+// Large pictures
+
+struct Point {
+    @builtin(position) place : vec4f,
+    @location(0) @interpolate(flat) polygon : u32,
+    // Only from places inside of the polygon, also on its edges
+    @location(1) @interpolate(perspective, centroid) color : vec3f,
+    @location(2) @interpolate(perspective, centroid) texture : vec2f,
+}
+
+// Half of the width of a line, in pixels of the DS
+const HALF_LINE = 0.25;
+
+// The corners of a polygon from both sides in turn: 0, last, 1, last but one
+// and so on. That makes a strip of triangles which covers all of it.
+@vertex
+fn large_corner(@builtin(vertex_index) n : u32, @builtin(instance_index) index : u32) -> Point {
+    let polygon = polygons[index];
+    let i = min(n, polygon.count - 1);
+    var number = select(i / 2, polygon.count - (i + 1) / 2, (i & 1) == 1);
+    var shift = vec2f(0);
+    if polygon.is_line == 1 {
+        // A narrow rectangle around the line
+        let a = corners[polygon.first];
+        let b = corners[polygon.first + 1];
+        let way = vec2f(b.exact_x - a.exact_x, b.exact_y - a.exact_y);
+        let along = select(vec2f(1, 0), way / max(length(way), 0.001), length(way) > 0.001) * HALF_LINE;
+        let side = vec2f(-along.y, along.x);
+        let k = min(n, 3u);
+        number = k / 2;
+        shift = select(-along, along, number == 1) + select(-side, side, (k & 1) == 1);
+    }
+    let corner = corners[polygon.first + number];
+    let at = (vec2f(corner.exact_x, corner.exact_y) + shift) / vec2f(settings.width, settings.height);
+    // The graphics card divides by w again and uses it for the distance
+    let w = f32(corner.w);
+    let place = vec3f(at.x * 2 - 1, 1 - at.y * 2, f32(corner.depth) / f32(0xFFFFFF));
+    let values = corner.values;
+    return Point(
+        vec4f(place * w, w),
+        index,
+        vec3f(f32(values[0]), f32(values[1]), f32(values[2])),
+        vec2f(f32(values[3]), f32(values[4])),
+    );
+}
+
+fn large_color(point : Point) -> vec4i {
+    // What is a whole number may come out a little too small
+    let vertex = vec3i(floor(point.color + 1.0 / 256));
+    let texture = vec2i(floor(point.texture + 1.0 / 256));
+    var corner : Corner;
+    corner.values = array(vertex.r, vertex.g, vertex.b, texture.x, texture.y);
+    let color = color(polygons[point.polygon], corner);
+    if color.a <= settings.smallest_alpha {
+        discard;
+    }
+    return color;
+}
+
+// Colors from 0 to 1 here
+fn large_result(color : vec4i) -> vec4f {
+    let part = f32(color.a + 1) / 32;
+    return vec4f(vec3f(color.rgb) / 63 * part, part);
+}
+
+@fragment
+fn large_solid(point : Point) -> @location(0) vec4f {
+    let color = large_color(point);
+    if color.a < SOLID {
+        discard;
+    }
+    return large_result(color);
+}
+
+@fragment
+fn large_translucent(point : Point) -> @location(0) vec4f {
+    let color = large_color(point);
+    if color.a == SOLID {
+        discard;
+    }
+    return large_result(color);
 }
