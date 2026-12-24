@@ -9,6 +9,7 @@
 
 use crate::geometry::{Corner, Polygon, Scene};
 use crate::io::Io;
+use crate::letters::Letters;
 use crate::origin::{Origins, PICTURES};
 use crate::raster::{self, PART_BITS, Pixel};
 use crate::video::{HEIGHT, WIDTH};
@@ -69,6 +70,7 @@ pub struct Large {
     pub plain : bool,
     /// The large pictures, by their number in `Origins`.
     pub pictures : Option<Texture>,
+    pub letters : Letters,
 }
 
 impl Large {
@@ -234,6 +236,12 @@ impl Painter {
             device,
             queue,
         }
+    }
+
+    /// The letters for the window. None if pixels stay squares there.
+    pub fn with_letters<T>(&self, work : impl FnOnce(&mut Letters) -> T) -> Option<T> {
+        let mut shared = self.shared.lock().unwrap();
+        shared.soft.then(|| work(&mut shared.letters))
     }
 
     /// Begins to draw the same as `raster::draw`, if nothing is `missing`. The

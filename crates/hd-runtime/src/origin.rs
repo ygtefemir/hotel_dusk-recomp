@@ -48,6 +48,12 @@ pub struct Origin {
     /// What is not from a scene: red, green and blue with 10 bits each, in
     /// 16ths of a color of the screen.
     pub rest : u32,
+    /// Where this is in the smooth shape of a letter: 4 bits each for x and y,
+    /// then the number of its slot plus 1. 0 if there is no letter; else all of
+    /// the above is only what lies below it.
+    pub letter : u32,
+    /// The color where the letter covers the pixel, like `rest`.
+    pub ink : u32,
 }
 
 /// The brightest color, in 16ths.
@@ -64,7 +70,13 @@ fn pack(color : Rgb) -> u32 {
 
 impl Origin {
     pub fn exists(&self) -> bool {
-        self.parts[0].0 != 0
+        self.parts[0].0 != 0 || self.letter != 0
+    }
+
+    /// The colors below a letter and of the letter, for the screen. Below it
+    /// only if no part of that is from a scene.
+    pub fn letter_colors(&self) -> [Rgb; 2] {
+        [self.rest, self.ink].map(|color| unpack(color).map(|c| c / 16))
     }
 }
 
@@ -93,8 +105,17 @@ impl Tone {
             return color.into();
         }
         let parts = self.origin.parts.map(|part| part.with(part.weight() * factor / 16));
-        let rest = pack(unpack(self.origin.rest).map(|c| c * factor / 16 + more));
-        Tone { color, origin : Origin { parts, rest } }
+        let [rest, ink] = [self.origin.rest, self.origin.ink].map(|rest| pack(unpack(rest).map(|c| c * factor / 16 + more)));
+        Tone { color, origin : Origin { parts, rest, ink, letter : self.origin.letter } }
+    }
+
+    /// The color with a letter over it: `ink` is what it would be if the letter
+    /// covered the pixel, and `is_set` whether the one of the DS does.
+    pub fn below(self, letter : u32, is_set : bool, ink : Rgb) -> Tone {
+        let color = if is_set { ink } else { self.color };
+        // There is only room for one letter
+        let below = if self.origin.letter == 0 { self } else { self.color.into() };
+        Tone { color, origin : Origin { rest : pack(below.rest()), letter, ink : pack(ink.map(|c| c * 16)), ..below.origin } }
     }
 
     /// The result is `color`, which was made from this one and `other`, each
@@ -103,11 +124,27 @@ impl Tone {
         if !self.origin.exists() && !other.origin.exists() {
             return color.into();
         }
-        let (a, b) = (self.rest(), other.rest());
-        let rest = pack(std::array::from_fn(|n| (a[n] * factor + b[n] * other_factor) / 32));
+        // There is only room for one letter
+        let keeps = |tone : &Tone, factor : u32, than : u32| tone.origin.letter != 0 && factor > 0 && factor >= than;
+        let limit = |tone : &Tone, factor : u32| if tone.origin.letter == 0 { 0 } else { factor };
+        let first = keeps(self, factor, limit(other, other_factor));
+        let second = !first && keeps(other, other_factor, 0);
+        if self.origin.letter != 0 && !first {
+            return Tone::from(self.color).mixed(factor, other, other_factor, color);
+        }
+        if other.origin.letter != 0 && !second {
+            return self.mixed(factor, &other.color.into(), other_factor, color);
+        }
+        let mix = |a : Rgb, b : Rgb| pack(std::array::from_fn(|n| (a[n] * factor + b[n] * other_factor) / 32));
+        let (letter, ink) = match (first, second) {
+            (true, _) => (self.origin.letter, mix(unpack(self.origin.ink), other.color.map(|c| c * 16))),
+            (_, true) => (other.origin.letter, mix(self.color.map(|c| c * 16), unpack(other.origin.ink))),
+            _ => (0, 0),
+        };
+        let rest = mix(self.rest(), other.rest());
         let parts = |tone : &Tone, factor : u32| tone.origin.parts.map(|part| part.with(part.weight() * factor / 32));
         let parts = two_largest(parts(self, factor), parts(other, other_factor));
-        Tone { color, origin : Origin { parts, rest } }
+        Tone { color, origin : Origin { parts, rest, letter, ink } }
     }
 }
 
@@ -188,7 +225,14 @@ impl Origins {
     /// Where the scene has the color of this place.
     pub fn scene(&self, x : usize, y : usize) -> Origin {
         let part = self.current.map_or(Part(0), |picture| Part::new(picture, x, y, FULL));
-        Origin { parts : [part, Part(0)], rest : 0 }
+        Origin { parts : [part, Part(0)], ..Origin::default() }
+    }
+
+    /// The shape in this slot is another one now.
+    pub fn forget_letter(&mut self, slot : usize) {
+        for (_, origin) in self.stored.iter_mut().filter(|(_, origin)| origin.letter >> 8 == slot as u32 + 1) {
+            *origin = Origin::default();
+        }
     }
 
     /// The game stores a pixel in video memory.
@@ -226,7 +270,7 @@ mod tests {
     use super::*;
 
     fn scene(picture : u8) -> Tone {
-        Tone { color : [40; 3], origin : Origin { parts : [Part::new(picture, 3, 4, FULL), Part(0)], rest : 0 } }
+        Tone { color : [40; 3], origin : Origin { parts : [Part::new(picture, 3, 4, FULL), Part(0)], ..Origin::default() } }
     }
 
     /// The sum stays right when a pixel gets darker and is mixed with a plain
@@ -239,6 +283,34 @@ mod tests {
         assert_eq!(mixed.origin.parts, [Part::new(1, 3, 4, FULL / 4), Part(0)]);
         assert_eq!(Tone::from([1; 3]).mixed(16, &Tone::from([3; 3]), 16, [2; 3]), Tone::from([2; 3]));
         assert!(!scene(1).changed(0, WHITE, [63; 3]).origin.exists());
+    }
+
+    /// A letter goes through the same changes as what is below it, and stays
+    /// when it is mixed with something else.
+    #[test]
+    fn letters() {
+        let tone = |is_set : bool| Tone::from([10; 3]).below(0x123, is_set, [50, 40, 0]);
+        assert_eq!([true, false].map(|is_set| tone(is_set).color), [[50, 40, 0], [10; 3]]);
+        let dark = tone(true).changed(8, 0, [25, 20, 0]);
+        assert_eq!((dark.origin.letter, dark.origin.letter_colors()), (0x123, [[5; 3], [25, 20, 0]]));
+        let plain = Tone::from([20; 3]);
+        for mixed in [tone(false).mixed(16, &plain, 16, [15; 3]), plain.mixed(16, &tone(false), 16, [15; 3])] {
+            assert_eq!((mixed.color, mixed.origin.letter, mixed.origin.letter_colors()), ([15; 3], 0x123, [[15; 3], [35, 30, 10]]));
+        }
+        // Of two letters the one that can be seen better stays
+        let other = Tone::from([0; 3]).below(0x456, true, [60; 3]);
+        assert_eq!(tone(true).mixed(8, &other, 24, [57; 3]).origin.letter, 0x456);
+        assert_eq!(tone(true).mixed(24, &other, 8, [52; 3]).origin.letter, 0x123);
+        // Over a scene both are known
+        let over = scene(1).below(0x123, false, [63; 3]);
+        assert_eq!((over.origin.parts, over.origin.letter), (scene(1).origin.parts, 0x123));
+        let mut origins = Origins::default();
+        origins.store(1024, 7, over.origin);
+        assert_eq!(origins.find(1024, 7), over.origin);
+        origins.forget_letter(1);
+        assert_eq!(origins.find(1024, 7), over.origin);
+        origins.forget_letter(0);
+        assert!(!origins.find(1024, 7).exists());
     }
 
     /// When every picture is mixed with the last one, the two newest are left,

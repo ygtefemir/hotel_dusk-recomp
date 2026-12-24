@@ -12,6 +12,7 @@ mod io;
 pub mod language;
 pub mod library;
 mod legible;
+pub mod letters;
 mod math;
 mod memory;
 pub mod origin;

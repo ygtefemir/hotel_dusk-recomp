@@ -10,6 +10,16 @@
 @group(0) @binding(3) var<uniform> soft : u32;
 // The picture as `enlarge` left it
 @group(0) @binding(4) var enlarged : texture_2d<f32>;
+// For each pixel: which place of which letter is over it (`letter` and
+// `ink` of `Origin`)
+@group(0) @binding(5) var inks : texture_2d<u32>;
+// How far each place of a letter is from its edge: 1 is a pixel inside, 0 a
+// pixel outside
+@group(0) @binding(6) var shapes : texture_2d<f32>;
+
+// As in screen.rs and letters.rs
+const IN_ROW = 32;
+const SIZE = 16.0;
 
 // For `between_pixels`: letters and drawings have hard edges
 const CONTRAST = 1.3;
@@ -30,14 +40,23 @@ fn unpack(color : u32) -> vec3f {
     return vec3f((vec3u(color) >> vec3u(16, 8, 0)) & vec3u(0xFF)) / 255;
 }
 
+// The console is held like a book: its x goes up, its y to the right
+fn turned(way : vec2f) -> vec2f {
+    return vec2f(-way.y, way.x);
+}
+
 // The part that a large picture has in a color. `away` is the way from the
 // middle of the pixel.
 fn part(word : u32, away : vec2f) -> vec3f {
     let middle = vec2f(f32(word & 0xFF), f32(word >> 8 & 0xFF)) + 0.5;
-    // The console is held like a book: its x goes up, its y to the right
-    let at = (middle + vec2f(-away.y, away.x)) / vec2f(256, 192);
+    let at = (middle + turned(away)) / vec2f(256, 192);
     let color = textureSampleLevel(large, blend, at, word >> 16 & 7, 0).rgb;
     return color * f32(word >> 19) / 4096;
+}
+
+// 16ths of a color, with 10 bits for each
+fn unpack_parts(color : u32) -> vec3f {
+    return vec3f((vec3u(color) >> vec3u(0, 10, 20)) & vec3u(0x3FF)) / (63 * 16);
 }
 
 // The color at a place, as if this pixel of the picture were there.
@@ -48,8 +67,7 @@ fn color_of(pixel : vec2i, at : vec2f) -> vec3f {
         return unpack(shown.x);
     }
     let away = at - vec2f(pixel) - 0.5;
-    let rest = (vec3u(shown.y) >> vec3u(0, 10, 20)) & vec3u(0x3FF);
-    var color = vec3f(rest) / (63 * 16) + part(shown.z, away);
+    var color = unpack_parts(shown.y) + part(shown.z, away);
     if shown.w != 0 {
         color += part(shown.w, away);
     }
@@ -92,6 +110,23 @@ fn enlarge(corner : Corner) -> @location(0) vec4f {
     return between_pixels(&pixels, part, CONTRAST);
 }
 
+// Draws the letter at a place over the color, if there is one. A pixel of the
+// window is `size` pixels of the picture wide.
+fn with_letter(color : vec3f, at : vec2f, size : f32) -> vec4f {
+    let pixel = vec2i(floor(at));
+    let ink = textureLoad(inks, pixel, 0);
+    if ink.x == 0 {
+        return vec4f(color, 1);
+    }
+    let slot = (ink.x >> 8) - 1;
+    let middle = vec2f(f32(ink.x & 0xF), f32(ink.x >> 4 & 0xF)) + 0.5;
+    let place = middle + turned(at - vec2f(pixel) - 0.5);
+    let corner = vec2f(f32(slot % IN_ROW), f32(slot / IN_ROW)) * SIZE;
+    let all = vec2f(textureDimensions(shapes)) / f32(textureDimensions(shapes).x) * SIZE * IN_ROW;
+    let inside = textureSampleLevel(shapes, blend, (corner + place) / all, 0).r * 2 - 1;
+    return vec4f(mix(color, unpack_parts(ink.y), clamp(inside / size + 0.5, 0, 1)), 1);
+}
+
 // Every plain pixel of the picture stays a sharp square, unless `soft` is on.
 // Only on the border of two of them, in the width of one pixel of the window,
 // their colors are mixed: without that some squares would be wider than others
@@ -104,7 +139,7 @@ fn show(corner : Corner) -> @location(0) vec4f {
     let window_pixel = fwidth(at);
     let mixed = soft != 0 && !all_large(pixel - 1);
     if mixed && soft == 2 {
-        return textureSampleLevel(enlarged, blend, corner.at, 0);
+        return with_letter(textureSampleLevel(enlarged, blend, corner.at, 0).rgb, at, window_pixel.x);
     }
     let width = select(window_pixel, vec2f(1), mixed);
     let second = clamp((at - border) / width + 0.5, vec2f(0), vec2f(1));
@@ -117,5 +152,5 @@ fn show(corner : Corner) -> @location(0) vec4f {
             color += color_of(pixel - 1 + side, at) * weight;
         }
     }
-    return vec4f(color, 1);
+    return with_letter(color, at, window_pixel.x);
 }

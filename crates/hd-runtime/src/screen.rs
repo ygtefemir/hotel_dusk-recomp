@@ -4,6 +4,7 @@
 use egui::{ClippedPrimitive, TexturesDelta};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use hd_runtime::gpu::{self, Large, Painter};
+use hd_runtime::letters::{CELL, SLOTS};
 use hd_runtime::video::Shown;
 use std::sync::{Arc, Mutex};
 use wgpu::*;
@@ -47,6 +48,10 @@ pub struct Screen {
     enlarged : Texture,
     /// The large pictures that the parts of `picture` are in.
     large : Texture,
+    /// Where the letters are in `picture`, and their colors.
+    inks : Texture,
+    /// The shapes of the letters, in rows of `IN_ROW`.
+    shapes : Texture,
     sampler : Sampler,
     /// What the shader has to know besides the pictures.
     settings : Buffer,
@@ -55,6 +60,9 @@ pub struct Screen {
 }
 
 const ENLARGED : TextureFormat = TextureFormat::Rgba8Unorm;
+
+/// How many letters are next to each other in `shapes`. The shader knows it, too.
+const IN_ROW : usize = 32;
 
 /// Larger pictures than this would be more work than one can see.
 const LARGEST_SCALE : u32 = 6;
@@ -83,7 +91,7 @@ impl Screen {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
 
-        // The four numbers of a `Shown`
+        // The numbers of a `Shown`: four for the picture, two for its letters
         let picture = texture(&device, TextureFormat::Rgba32Uint, size, TextureUsages::COPY_DST);
         let pipelines = [("enlarge", ENLARGED), ("show", config.format)].map(|(name, format)| pipeline(&device, name, format));
         let enlarged = texture(&device, ENLARGED, (1, 1), TextureUsages::RENDER_ATTACHMENT);
@@ -99,10 +107,13 @@ impl Screen {
             mapped_at_creation : false,
         });
         let large = texture(&device, TextureFormat::Rgba8Unorm, (1, 1), TextureUsages::empty());
+        let inks = texture(&device, TextureFormat::Rg32Uint, size, TextureUsages::COPY_DST);
+        let shapes_size = ((IN_ROW * CELL) as u32, (SLOTS / IN_ROW * CELL) as u32);
+        let shapes = texture(&device, TextureFormat::R8Unorm, shapes_size, TextureUsages::COPY_DST);
         let shared = Arc::new(Mutex::new(Large::default()));
         let painter = Painter::new(device.clone(), queue.clone(), shared.clone());
         let menu = Renderer::new(&device, config.format, RendererOptions::default());
-        let mut screen = Screen { surface, config, device, queue, pipelines, picture, enlarged, large, sampler, settings, menu, shared };
+        let mut screen = Screen { surface, config, device, queue, pipelines, picture, enlarged, large, inks, shapes, sampler, settings, menu, shared };
         screen.follow_scale();
         Ok((screen, painter))
     }
@@ -142,14 +153,31 @@ impl Screen {
 
     /// Replaces the picture.
     pub fn load(&mut self, picture : &[Shown]) {
-        // They are new ones after the size of the window has changed
-        if let Some(large) = &self.shared.lock().unwrap().pictures {
-            self.large = large.clone();
+        let changed = {
+            let mut shared = self.shared.lock().unwrap();
+            // They are new ones after the size of the window has changed
+            if let Some(large) = &shared.pictures {
+                self.large = large.clone();
+            }
+            std::mem::take(&mut shared.letters.changed)
+        };
+        for (slot, distances) in changed {
+            let origin = Origin3d { x : (slot % IN_ROW * CELL) as u32, y : (slot / IN_ROW * CELL) as u32, z : 0 };
+            self.write(&self.shapes, origin, CELL as u32, &distances);
         }
-        let numbers = picture.iter().flat_map(|pixel| [pixel.color, pixel.origin.rest, pixel.origin.parts[0].0, pixel.origin.parts[1].0]);
-        let bytes : Vec<u8> = numbers.flat_map(u32::to_le_bytes).collect();
-        let rows = TexelCopyBufferLayout { offset : 0, bytes_per_row : Some(self.picture.width() * 16), rows_per_image : None };
-        self.queue.write_texture(self.picture.as_image_copy(), &bytes, rows, self.picture.size());
+        let numbers = |pixel : &Shown| [pixel.color, pixel.origin.rest, pixel.origin.parts[0].0, pixel.origin.parts[1].0];
+        let bytes : Vec<u8> = picture.iter().flat_map(numbers).flat_map(u32::to_le_bytes).collect();
+        self.write(&self.picture, Origin3d::ZERO, self.picture.width(), &bytes);
+        let bytes : Vec<u8> = picture.iter().flat_map(|pixel| [pixel.origin.letter, pixel.origin.ink]).flat_map(u32::to_le_bytes).collect();
+        self.write(&self.inks, Origin3d::ZERO, self.inks.width(), &bytes);
+    }
+
+    /// Replaces a part of a picture that is `width` pixels wide and begins at `origin`.
+    fn write(&self, texture : &Texture, origin : Origin3d, width : u32, bytes : &[u8]) {
+        let row = width * texture.format().block_copy_size(None).unwrap();
+        let rows = TexelCopyBufferLayout { offset : 0, bytes_per_row : Some(row), rows_per_image : None };
+        let size = Extent3d { width, height : bytes.len() as u32 / row, depth_or_array_layers : 1 };
+        self.queue.write_texture(TexelCopyTextureInfo { origin, ..texture.as_image_copy() }, bytes, rows, size);
     }
 
     /// Draws the picture into the window, and the menu over it. Waits for the
@@ -212,13 +240,15 @@ impl Screen {
     /// has drawn.
     fn draw_picture(&self, pass : &mut RenderPass, n : usize) {
         let large = self.large.create_view(&TextureViewDescriptor { dimension : Some(TextureViewDimension::D2Array), ..Default::default() });
-        let [picture, enlarged] = [&self.picture, &self.enlarged].map(|texture| texture.create_view(&Default::default()));
+        let [picture, enlarged, inks, shapes] = [&self.picture, &self.enlarged, &self.inks, &self.shapes].map(|texture| texture.create_view(&Default::default()));
         let resources = [
             BindingResource::TextureView(&picture),
             BindingResource::TextureView(&large),
             BindingResource::Sampler(&self.sampler),
             self.settings.as_entire_binding(),
             BindingResource::TextureView(&enlarged),
+            BindingResource::TextureView(&inks),
+            BindingResource::TextureView(&shapes),
         ];
         let entries = resources.into_iter().zip(0..).map(|(resource, binding)| BindGroupEntry { binding, resource });
         // Each has a place only for what it reads

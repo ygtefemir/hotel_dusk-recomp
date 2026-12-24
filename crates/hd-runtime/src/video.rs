@@ -4,6 +4,7 @@
 use crate::{Memory, arm7, legible};
 use crate::gpu::{self, Painter};
 use crate::io::{DISPCAPCNT, Io, POWCNT1};
+use crate::letters::{self, SIZE, Shape};
 use crate::origin::{Origin, Origins, Tone};
 use crate::raster::{self, Pixel};
 use crate::vram::{Area, Vram};
@@ -26,8 +27,9 @@ pub struct Input {
     pub blowing : bool,
 }
 
-/// A pixel of a finished screen. `color` alone is the picture of the DS; with
-/// `origin` it can be made again from the large pictures.
+/// A pixel of a finished screen. `color` alone is the picture of the DS, unless
+/// there is a letter: then it is without that. With `origin` it can be made
+/// again from the large pictures and the shapes of the letters.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Shown {
     /// 0x00RRGGBB
@@ -53,6 +55,8 @@ pub struct Video {
     /// The painter is still at work on the next one.
     painting : bool,
     origins : Origins,
+    /// The objects of both engines that are smooth letters in this picture.
+    letters : [Vec<Option<Letter>>; 2],
     /// DISPCAPCNT while the picture is being captured.
     capture : Option<u32>,
 }
@@ -67,6 +71,7 @@ impl Default for Video {
             scene : Vec::new(),
             painting : false,
             origins : Origins::default(),
+            letters : Default::default(),
             capture : None,
         }
     }
@@ -107,6 +112,7 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         if line == 0 {
             mem.io.reload_references();
             finish_scene(mem);
+            find_letters(mem);
         }
         let a_is_upper = mem.io.get(POWCNT1) >> 15 == 1;
         let has_power = mem.io.get(POWCNT1) & 1 == 1;
@@ -137,6 +143,24 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         start_scene(mem);
     }
     mem.video.output = Some(output);
+}
+
+/// Finds the objects that are letters and gives them smooth shapes. Only at the
+/// start of a picture: the game does not change its objects while they are drawn.
+fn find_letters(mem : &mut Memory) {
+    let shapes = [0, 1].map(|engine| view(mem, engine, 0).letter_shapes());
+    let find = |painter : &Painter| {
+        painter.with_letters(|letters| {
+            shapes.each_ref().map(|shapes| {
+                let slot = |shape : &Option<(Shape, u16)>| shape.map(|(shape, color)| Letter::new(letters.slot(&shape), &shape, color));
+                shapes.iter().map(slot).collect()
+            })
+        })
+    };
+    let found = mem.video.painter.as_ref().and_then(find);
+    mem.video.letters = found.unwrap_or_default();
+    let reused = mem.video.painter.as_ref().and_then(|painter| painter.with_letters(|letters| std::mem::take(&mut letters.reused)));
+    reused.into_iter().flatten().for_each(|slot| mem.video.origins.forget_letter(slot));
 }
 
 /// The graphics card draws while the game goes on.
@@ -203,20 +227,19 @@ fn capture_line(mem : &mut Memory, control : u32, line : usize, picture : &[Tone
         mem.io.geometry.note("ana bellekten resim yakalama");
     }
     for (x, shown) in picture.iter().enumerate().take(width) {
-        // 5 bits for each color, and whether the pixel is visible
+        // The color, and whether the pixel is visible
         let first = || match (bits(24, 1), mem.video.scene.get(line * WIDTH + x)) {
-            (0, _) => (Tone { color : shown.color.map(|c| c >> 1), ..*shown }, true),
+            (0, _) => (*shown, true),
             (_, Some(pixel)) => {
                 let origin = if pixel.alpha == 31 { mem.video.origins.scene(x, line) } else { Origin::default() };
-                (Tone { color : pixel.color.map(|c| c >> 1), origin }, pixel.alpha > 0)
+                (Tone { color : pixel.color, origin }, pixel.alpha > 0)
             }
             _ => (Tone::default(), false),
         };
         let second = || {
             let at = place(bank_shown, bits(26, 3), x);
             let value = mem.vram.read16(Area::Plain, at);
-            let color = [0, 5, 10].map(|shift| value as u32 >> shift & 0x1F);
-            (Tone { color, origin : mem.video.origins.find(at, value) }, value & OPAQUE != 0)
+            (Tone { color : rgb(value), origin : mem.video.origins.find(at, value) }, value & OPAQUE != 0)
         };
         let (tone, visible) = match bits(29, 3) {
             0 => first(),
@@ -224,11 +247,12 @@ fn capture_line(mem : &mut Memory, control : u32, line : usize, picture : &[Tone
             _ => {
                 let ((a, a_visible), (b, b_visible)) = (first(), second());
                 let (part_a, part_b) = (factors.0.min(16) * a_visible as u32, factors.1.min(16) * b_visible as u32);
-                let color = std::array::from_fn(|n| ((a.color[n] * part_a + b.color[n] * part_b) / 16).min(31));
+                let color = std::array::from_fn(|n| (((a.color[n] >> 1) * part_a + (b.color[n] >> 1) * part_b) / 16).min(31) * 2);
                 (a.mixed(part_a * 2, &b, part_b * 2, color), part_a > 0 || part_b > 0)
             }
         };
-        let [red, green, blue] = tone.color;
+        // 5 bits for each
+        let [red, green, blue] = tone.color.map(|c| c >> 1);
         let value = (red | green << 5 | blue << 10 | (visible as u32) << 15) as u16;
         let at = place(bits(16, 3), bits(18, 3), x);
         mem.vram.write(Area::Plain, at, value.to_le_bytes());
@@ -254,6 +278,46 @@ struct Object {
     alpha : u8,
 }
 
+/// An object that is shown as a smooth letter.
+#[derive(Clone, Copy)]
+struct Letter {
+    slot : u32,
+    color : u16,
+    /// First and last column and row with a pixel. Letters are close to each
+    /// other, so only this part of an object belongs to its own.
+    columns : (usize, usize),
+    rows : (usize, usize),
+}
+
+impl Letter {
+    fn new(slot : usize, shape : &Shape, color : u16) -> Letter {
+        let columns = shape.iter().fold(0, |all, row| all | row);
+        let has_pixel = |row : &usize| shape[*row] != 0;
+        Letter {
+            slot : slot as u32,
+            color,
+            columns : (columns.trailing_zeros() as usize, 15 - columns.leading_zeros() as usize),
+            rows : ((0..SIZE).find(has_pixel).unwrap_or(0), (0..SIZE).rfind(has_pixel).unwrap_or(0)),
+        }
+    }
+
+    /// `Origin::letter` for this place in the object.
+    fn at(&self, x : usize, y : usize) -> Option<u32> {
+        let inside = |(first, last) : (usize, usize), at : usize| (first..=last).contains(&at);
+        (inside(self.columns, x) && inside(self.rows, y)).then_some((self.slot + 1) << 8 | (y << 4 | x) as u32)
+    }
+}
+
+/// A smooth letter at a pixel.
+#[derive(Clone, Copy)]
+struct Ink {
+    /// As in `Origin`.
+    letter : u32,
+    /// Whether the letter of the DS has this pixel.
+    is_set : bool,
+    object : Object,
+}
+
 /// Bits of layers in BLDCNT and the window registers. 0-3 are backgrounds.
 const OBJECTS : usize = 4;
 const BACKDROP : usize = 5;
@@ -268,6 +332,8 @@ struct Engine<'a> {
     /// The picture of the 3D engine.
     scene : &'a [Pixel],
     origins : &'a Origins,
+    /// By the number of the object. Empty without smooth letters.
+    letters : &'a [Option<Letter>],
     b : bool,
     line : usize,
     control : u32,
@@ -281,6 +347,7 @@ fn view(mem : &Memory, engine : usize, line : usize) -> Engine<'_> {
         oam : &mem.oam[engine * 0x400..][..0x400],
         scene : &mem.video.scene,
         origins : &mem.video.origins,
+        letters : &mem.video.letters[engine],
         b : engine == 1,
         line,
         control : 0,
@@ -342,13 +409,22 @@ fn darker(tone : Tone, factor : u32) -> Tone {
 struct Layers {
     /// Number, priority and colors; the upper-most first.
     backgrounds : Vec<(usize, u16, Layer)>,
-    objects : [Option<Object>; WIDTH],
+    objects : Objects,
     windows : [u8; WIDTH],
     backdrop : u16,
     scene : Option<[Pixel; WIDTH]>,
     /// For backgrounds 2 and 3.
     stored : [Option<StoredLine>; 2],
     effects : Effects,
+}
+
+/// A line of objects.
+struct Objects {
+    /// The upper-most at each pixel, without letters.
+    upper : [Option<Object>; WIDTH],
+    letters : [Option<Ink>; WIDTH],
+    /// Where the object window is.
+    window : [bool; WIDTH],
 }
 
 /// A line of video memory that a background shows.
@@ -361,7 +437,8 @@ struct StoredLine {
 }
 
 fn shown(tone : Tone) -> Shown {
-    let [red, green, blue] = tone.color.map(|c| c << 2 | c >> 4);
+    let color = if tone.origin.letter == 0 { tone.color } else { tone.origin.letter_colors()[0] };
+    let [red, green, blue] = color.map(|c| c << 2 | c >> 4);
     Shown { color : red << 16 | green << 8 | blue, origin : tone.origin }
 }
 
@@ -438,11 +515,11 @@ impl Engine<'_> {
             .filter_map(|bg| Some((bg, self.register(BG_CONTROL + 2 * bg as u32) & 3, self.background(bg)?)))
             .collect();
         backgrounds.sort_by_key(|(bg, priority, _)| (*priority, *bg));
-        let (objects, object_window) = self.objects();
+        let objects = self.objects();
         let layers = Layers {
             backgrounds,
+            windows : self.windows(&objects.window),
             objects,
-            windows : self.windows(&object_window),
             backdrop : self.standard_color(0),
             scene : self.has_scene().then(|| std::array::from_fn(|x| self.scene_pixel(x))),
             stored : [2, 3].map(|bg| self.stored_line(bg)),
@@ -455,21 +532,30 @@ impl Engine<'_> {
         // Most lines have nothing to do with a scene, and are done faster
         let origins = layers.scene.is_some() && self.origins.scene(0, 0).exists()
             || layers.stored.iter().any(Option::is_some)
-            || layers.objects.iter().flatten().any(|object| object.stored.is_some());
+            || layers.objects.upper.iter().flatten().any(|object| object.stored.is_some());
         if origins {
-            std::array::from_fn(|x| self.pixel::<true>(&layers, x))
+            std::array::from_fn(|x| self.with_letter::<true>(&layers, x))
         } else {
-            std::array::from_fn(|x| self.pixel::<false>(&layers, x))
+            std::array::from_fn(|x| self.with_letter::<false>(&layers, x))
+        }
+    }
+
+    /// The pixel, and the smooth letter over it if there is one.
+    fn with_letter<const ORIGINS : bool>(&self, layers : &Layers, x : usize) -> Tone {
+        let tone = self.pixel::<ORIGINS>(layers, x, layers.objects.upper[x]);
+        match layers.objects.letters[x].filter(|_| layers.windows[x] >> OBJECTS & 1 == 1) {
+            Some(Ink { letter, is_set, object }) => tone.below(letter, is_set, self.pixel::<ORIGINS>(layers, x, Some(object)).color),
+            None => tone,
         }
     }
 
     /// `ORIGINS` is false to leave out where the color comes from.
-    fn pixel<const ORIGINS : bool>(&self, layers : &Layers, x : usize) -> Tone {
+    fn pixel<const ORIGINS : bool>(&self, layers : &Layers, x : usize, object : Option<Object>) -> Tone {
         let visible = |layer : usize| layers.windows[x] >> layer & 1 == 1;
         // The two upper-most layers at this pixel
         let mut found = [(BACKDROP, layers.backdrop); 2];
         let mut count = 0;
-        let object = layers.objects[x].filter(|_| visible(OBJECTS));
+        let object = object.filter(|_| visible(OBJECTS));
         // An object lies on top of the backgrounds with its priority
         let mut waiting = object;
         for (bg, priority, layer) in &layers.backgrounds {
@@ -708,23 +794,47 @@ impl Engine<'_> {
         }
     }
 
-    /// The upper-most object at each pixel, and where the object window is.
-    fn objects(&self) -> ([Option<Object>; WIDTH], [bool; WIDTH]) {
-        let mut result = [None; WIDTH];
-        let mut window = [false; WIDTH];
+    fn objects(&self) -> Objects {
+        let mut result = Objects { upper : [None; WIDTH], letters : [None; WIDTH], window : [false; WIDTH] };
         if self.control >> 12 & 1 == 1 {
             for n in 0..128 {
-                self.object(n, &mut result, &mut window);
+                self.object(n, &mut result);
             }
         }
-        (result, window)
+        result
+    }
+
+    /// The shapes and colors of all objects that can be letters: 16x16 pixels of one color
+    /// out of 16, neither turned nor mirrored.
+    fn letter_shapes(&self) -> Vec<Option<(Shape, u16)>> {
+        let shape = |n : usize| {
+            let [first, second, third] = [0, 2, 4].map(|at| self.oam_half(n * 8 + at));
+            let is_plain = first & 0xF300 == 0 && first >> 10 & 3 < 2 && second & 0xF000 == 0x4000;
+            if self.control >> 12 & 1 == 0 || !is_plain {
+                return None;
+            }
+            let mut color = 0;
+            let mut shape = [0; SIZE];
+            for (y, x) in (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (y, x))) {
+                let pixel = self.object_pixel(first, third, SIZE, x, y);
+                if pixel & OPAQUE != 0 {
+                    if color != 0 && pixel != color {
+                        return None;
+                    }
+                    color = pixel;
+                    shape[y] |= 1 << x;
+                }
+            }
+            letters::is_letter(&shape).then_some((shape, color))
+        };
+        (0..128).map(shape).collect()
     }
 
     fn oam_half(&self, at : usize) -> u16 {
         u16::from_le_bytes([self.oam[at], self.oam[at + 1]])
     }
 
-    fn object(&self, n : usize, result : &mut [Option<Object>; WIDTH], window : &mut [bool; WIDTH]) {
+    fn object(&self, n : usize, result : &mut Objects) {
         let [first, second, third] = [0, 2, 4].map(|at| self.oam_half(n * 8 + at));
         let (affine, double) = (first >> 8 & 1 == 1, first >> 9 & 1 == 1);
         let shape = first as usize >> 14;
@@ -761,6 +871,7 @@ impl Engine<'_> {
             return;
         }
 
+        let letter = self.letters.get(n).copied().flatten();
         for column in 0..area_width {
             let x = left + column as i32;
             if !(0..WIDTH as i32).contains(&x) {
@@ -783,17 +894,32 @@ impl Engine<'_> {
                 continue;
             };
             let color = self.object_pixel(first, third, width, from_x, from_y);
+            let x = x as usize;
+            let is_above = |other : Option<Object>| other.is_none_or(|other| priority < other.priority);
+            let above_letter = is_above(result.letters[x].map(|ink| ink.object));
+            if let Some(letter) = letter {
+                let is_set = color & OPAQUE != 0;
+                // Pixels of letters are more important than what is around others
+                let wins = result.letters[x].is_none_or(|other| if other.is_set == is_set { above_letter } else { is_set });
+                if let Some(at) = letter.at(from_x, from_y) && wins && is_above(result.upper[x]) {
+                    let object = Object { color : letter.color, stored : None, priority, translucent : kind != 0, alpha : 0 };
+                    result.letters[x] = Some(Ink { letter : at, is_set, object });
+                }
+                continue;
+            }
             if color & OPAQUE == 0 {
                 continue;
             }
-            let x = x as usize;
             if kind == 2 {
-                window[x] = true;
-            } else if result[x].is_none_or(|other : Object| priority < other.priority) {
+                result.window[x] = true;
+            } else if is_above(result.upper[x]) {
+                if above_letter {
+                    result.letters[x] = None;
+                }
                 let alpha = if kind == 3 { alpha + 1 } else { 0 };
                 let place = || self.vram.plain(self.area(Area::ObjectA, Area::ObjectB), self.object_bitmap(third, width, from_x, from_y));
                 let stored = stored.then(place).flatten().map(|at| at as u32);
-                result[x] = Some(Object { color, stored, priority, translucent : kind != 0, alpha });
+                result.upper[x] = Some(Object { color, stored, priority, translucent : kind != 0, alpha });
             }
         }
     }
@@ -986,6 +1112,67 @@ mod tests {
         matrix(&mut mem, [0, 256, 256, 0]); // rows and columns swapped
         write_object(&mut mem, 0, [0x100 | 10, 2, 1]);
         assert_eq!([10, 11, 12, 17].map(|n| line(&mem, n, 4)), ["..R.", "..R.", "....", "..G."]);
+    }
+
+    /// Smooth letters do not change the picture of the DS: other objects lie
+    /// over and below them as before, and blending takes the same colors.
+    #[test]
+    fn letters_keep_the_picture() {
+        let mut mem = memory(0x1010);
+        mem.write16(BASE + BLDCNT, 0x3F10);
+        mem.write16(BASE + BLDALPHA, 0x0808);
+        (1..256).for_each(|n| mem.write16(OBJECT_COLORS + n * 2, (n * 1234) as u16));
+        // Tiles 1 and 2 are two parts of a letter, tile 3 is filled
+        for (tile, rows) in [(1, [0x1001, 0x0011, 0x0101, 0x1001]), (2, [0x0111, 0x1000, 0x0100, 0x1111]), (3, [0x1111_1111; 4])] {
+            (0..).zip(rows).for_each(|(row, pixels)| mem.write32(OBJECT_TILES + tile * 0x20 + row * 8, pixels));
+        }
+        let mut random = 1u32;
+        let mut next = |most : u32| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (random >> 16) % most
+        };
+        let mut found = 0;
+        for _ in 0..200 {
+            for n in 0..12 {
+                // Half of them are 16x16 pixels, with tiles that are not filled
+                let (size, tile) = if n % 2 == 0 { (0x4000, 1 + next(2)) } else { (0, 1 + next(3)) };
+                let attributes = [next(12) | next(2) << 10, size | next(24), tile | next(4) << 10 | next(16) << 12];
+                write_object(&mut mem, n, attributes.map(|value| value as u16));
+            }
+            for line in 0..28 {
+                mem.video.letters = Default::default();
+                let plain = view(&mem, 0, line).compose(true).map(|tone| tone.color);
+                let shapes = view(&mem, 0, 0).letter_shapes();
+                mem.video.letters[0] = shapes.iter().map(|shape| shape.map(|(shape, color)| Letter::new(7, &shape, color))).collect();
+                let smooth = view(&mem, 0, line).compose(true);
+                assert_eq!(smooth.map(|tone| tone.color), plain, "line {line}");
+                found += smooth.iter().filter(|tone| tone.origin.letter != 0).count();
+            }
+        }
+        assert!(found > 10_000, "{found}");
+    }
+
+    /// Below a letter is what the picture has without it. The place in the
+    /// letter is known for all pixels between its first and last ones.
+    #[test]
+    fn below_a_letter() {
+        let mut mem = memory(0x1010);
+        mem.write16(OBJECT_COLORS + 2, RED);
+        mem.write16(OBJECT_COLORS + 4, GREEN);
+        mem.write32(OBJECT_TILES + 0x20 + 4, 0x0101_0000); // second line: pixels 4 and 6
+        write_object(&mut mem, 0, [10, 0x4000 | 20, 1]);
+        let shapes = view(&mem, 0, 0).letter_shapes();
+        assert_eq!(shapes.iter().flatten().count(), 1);
+        assert_eq!(shapes[0].unwrap(), (std::array::from_fn(|row| if row == 1 { 0x50 } else { 0 }), RED | OPAQUE));
+        mem.video.letters[0] = vec![Some(Letter::new(2, &shapes[0].unwrap().0, RED | OPAQUE))];
+        let mut screen = [Shown::default(); WIDTH];
+        let view = view(&mem, 0, 11);
+        view.show(&view.compose(true), &mut screen);
+        assert_eq!([23, 24, 25, 26, 27].map(|x| screen[x].origin.letter), [0, 0x314, 0x315, 0x316, 0]);
+        assert_eq!((screen[24].color, screen[24].origin.letter_colors()[1], screen[25].color), (0x0000FF, [63, 0, 0], 0x0000FF));
+        // Two colors, or turned: not a letter
+        mem.write32(OBJECT_TILES + 0x20 + 4, 0x0201_0000);
+        assert_eq!(super::view(&mem, 0, 0).letter_shapes().iter().flatten().count(), 0);
     }
 
     /// The object window and window 0 choose which layers are visible.
