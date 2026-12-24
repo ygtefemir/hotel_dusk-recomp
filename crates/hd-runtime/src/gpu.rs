@@ -31,10 +31,25 @@ const MEMORY_SIZE : usize = TEXTURE_SIZE + 0x2_0000;
 enum Kind {
     /// The solid pixels of any polygon.
     Solid,
-    /// The translucent ones, with their polygon ID. They can hide what comes
-    /// later, or not.
-    Translucent { id : u32, hides : bool },
+    /// The translucent ones, with their polygon ID.
+    Translucent { id : u32, rule : Rule },
 }
+
+/// What the distance of translucent pixels does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rule {
+    /// They do not hide what comes later.
+    Shows,
+    Hides,
+    /// They are only drawn on something at the same distance. The game marks an
+    /// object like that: it draws it again in one color.
+    Equal,
+}
+
+const KINDS : [Kind; 4] = {
+    let id = 0;
+    [Kind::Solid, Kind::Translucent { id, rule : Rule::Shows }, Kind::Translucent { id, rule : Rule::Hides }, Kind::Translucent { id, rule : Rule::Equal }]
+};
 
 /// Corners of the largest polygon: a rectangle that is cut on all six sides of
 /// the view.
@@ -120,9 +135,8 @@ impl Pace {
 
 /// One size of the pictures.
 struct Drawing {
-    solid : RenderPipeline,
-    /// By whether the pixels hide what comes later.
-    translucent : [RenderPipeline; 2],
+    /// For each of `KINDS`.
+    pipelines : [RenderPipeline; 4],
     corners : u32,
     /// The largest value of a color.
     white : f64,
@@ -158,7 +172,7 @@ pub fn missing(io : &Io, scene : &Scene) -> Option<&'static str> {
     if raster::background(io).alpha == 0 {
         return Some("ekran kartında boş arka plan");
     }
-    if any(|polygon| polygon.attributes >> 14 & 1 == 1) {
+    if scene.polygons.iter().any(|polygon| is_equal(polygon) && !is_mark(polygon, scene)) {
         return Some("ekran kartında eşit derinlik");
     }
     if io.get(raster::DISP3DCNT) >> 3 & 1 == 0 && any(raster::is_translucent) {
@@ -196,17 +210,15 @@ impl Painter {
         // Preparing a shader takes seconds, so all of them are done at once
         let [small, large] = std::thread::scope(|threads| {
             let pipelines = [false, true].map(|large| {
-                let kinds = [Kind::Solid, Kind::Translucent { id : 0, hides : false }, Kind::Translucent { id : 0, hides : true }];
                 let (device, layout, shader) = (&device, &layout, &shader);
-                kinds.map(|kind| threads.spawn(move || pipeline(device, layout, shader, kind, large)))
+                KINDS.map(|kind| threads.spawn(move || pipeline(device, layout, shader, kind, large)))
             });
             // Only a bug in the shader makes it panic, and then the game cannot go on
             pipelines.map(|pipelines| pipelines.map(|thread| thread.join().unwrap()))
         });
-        let drawing = |[solid, first, second] : [RenderPipeline; 3], corners, white| Drawing { solid, translucent : [first, second], corners, white };
         Painter {
-            small : drawing(small, 4, 1.0),
-            large : drawing(large, MOST_CORNERS, 63.0),
+            small : Drawing { pipelines : small, corners : 4, white : 1.0 },
+            large : Drawing { pipelines : large, corners : MOST_CORNERS, white : 63.0 },
             colors : target(&device, COLORS, 1, 1, 1, TextureUsages::COPY_SRC),
             depths : target(&device, DEPTHS, 1, 1, 1, TextureUsages::empty()),
             large_targets : None,
@@ -352,11 +364,11 @@ impl Painter {
         pass.set_bind_group(0, &bindings, &[]);
         for &(kind, start, end) in steps {
             // The stencil keeps the ID of the last translucent polygon, plus one
-            let (pipeline, mark) = match kind {
-                Kind::Solid => (&drawing.solid, 0),
-                Kind::Translucent { id, hides } => (&drawing.translucent[hides as usize], id + 1),
+            let (number, mark) = match kind {
+                Kind::Solid => (0, 0),
+                Kind::Translucent { id, rule } => (1 + rule as usize, id + 1),
             };
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&drawing.pipelines[number]);
             pass.set_stencil_reference(mark);
             pass.draw(0..drawing.corners, start..end);
         }
@@ -380,6 +392,19 @@ impl Painter {
         self.picture.unmap();
         Ok(pixels)
     }
+}
+fn is_equal(polygon : &Polygon) -> bool {
+    polygon.attributes >> 14 & 1 == 1
+}
+
+/// Whether a polygon is only drawn over another one with the same corners. Then
+/// both have exactly the same distances. The DS also takes those that are nearly
+/// the same, which a graphics card cannot do.
+fn is_mark(polygon : &Polygon, scene : &Scene) -> bool {
+    let place = |corner : &Corner| (corner.x, corner.y, corner.depth, corner.w);
+    let is_below = |other : &Polygon| !is_equal(other) && other.corners.iter().map(place).eq(polygon.corners.iter().map(place));
+    let hides = polygon.attributes >> 11 & 1 == 1;
+    matches!(polygon.attributes >> 16 & 0x1F, 1..=30) && !hides && scene.polygons.iter().any(is_below)
 }
 
 /// Whether a scene has only upright rectangles, most of them with textures of
@@ -464,8 +489,12 @@ impl Lists {
             self.step(Kind::Solid, start);
         }
         if translucent {
-            let (id, hides) = (attributes >> 24 & 0x3F, attributes >> 11 & 1 == 1);
-            self.step(Kind::Translucent { id, hides }, start);
+            let rule = match (is_equal(polygon), attributes >> 11 & 1 == 1) {
+                (true, _) => Rule::Equal,
+                (false, true) => Rule::Hides,
+                (false, false) => Rule::Shows,
+            };
+            self.step(Kind::Translucent { id : attributes >> 24 & 0x3F, rule }, start);
         }
     }
 }
@@ -528,15 +557,15 @@ fn layout(device : &Device) -> BindGroupLayout {
 
 fn pipeline(device : &Device, layout : &BindGroupLayout, shader : &ShaderModule, kind : Kind, large : bool) -> RenderPipeline {
     // Polygons with the same ID shine through only once
-    let (entry_points, compare, blend, hides) = match kind {
-        Kind::Solid => (["solid", "large_solid"], CompareFunction::Always, BlendState::REPLACE, true),
-        Kind::Translucent { hides, .. } => {
+    let (entry_points, compare, blend, rule) = match kind {
+        Kind::Solid => (["solid", "large_solid"], CompareFunction::Always, BlendState::REPLACE, Rule::Hides),
+        Kind::Translucent { rule, .. } => {
             let mix = |src_factor, dst_factor, operation| BlendComponent { src_factor, dst_factor, operation };
             let blend = BlendState {
                 color : mix(BlendFactor::One, BlendFactor::OneMinusSrcAlpha, BlendOperation::Add),
                 alpha : mix(BlendFactor::One, BlendFactor::One, BlendOperation::Max),
             };
-            (["translucent", "large_translucent"], CompareFunction::NotEqual, blend, hides)
+            (["translucent", "large_translucent"], CompareFunction::NotEqual, blend, rule)
         }
     };
     let face = StencilFaceState { compare, pass_op : StencilOperation::Replace, ..StencilFaceState::IGNORE };
@@ -557,8 +586,8 @@ fn pipeline(device : &Device, layout : &BindGroupLayout, shader : &ShaderModule,
         primitive : PrimitiveState { topology : PrimitiveTopology::TriangleStrip, ..Default::default() },
         depth_stencil : Some(DepthStencilState {
             format : DEPTHS,
-            depth_write_enabled : Some(hides),
-            depth_compare : Some(CompareFunction::Less),
+            depth_write_enabled : Some(rule == Rule::Hides),
+            depth_compare : Some(if rule == Rule::Equal { CompareFunction::Equal } else { CompareFunction::Less }),
             stencil : StencilState { front : face, back : face, read_mask : 0xFF, write_mask : 0xFF },
             bias : Default::default(),
         }),
@@ -697,6 +726,43 @@ pub mod tests {
             checked += 1;
         }
         assert!(checked > 5000, "{checked}");
+    }
+
+    /// The game marks an object by drawing it again, but not where something
+    /// else is in front of it. Both pictures show that. Without the object
+    /// below, the processor has to draw.
+    #[test]
+    fn marked_object() {
+        const SCALE : u32 = 3;
+        const MARK : u32 = 1 << 14 | 15 << 16;
+        let mut painter = painter();
+        let Some(painter) = painter.as_mut() else { return };
+        let mem = textured_memory();
+        // Slanted, so that every pixel has another distance
+        let slanted = |attributes| {
+            let mut object = polygon(&[[20, 10], [20, 90], [120, 80], [120, 20]], 0, attributes, 0);
+            object.corners.iter_mut().zip([9000, 9000, 700_000, 700_000]).for_each(|(corner, depth)| corner.depth = depth);
+            // The mark has another color
+            object.corners.iter_mut().for_each(|corner| corner.values[2] = if attributes == MARK { 0 } else { 63 });
+            object
+        };
+        let scene = |polygons| Scene { polygons, ..Scene::default() };
+        let marked = scene(vec![square(70, 5000, 31 << 16), slanted(31 << 16), slanted(MARK)]);
+        assert!(missing(&mem.io, &scene(vec![slanted(MARK)])).is_some());
+        assert!(missing(&mem.io, &marked).is_none());
+        let wanted = raster::draw(&mem.io, &mem.vram, &marked);
+        let (small, large) = both_pictures(painter, SCALE, false, &mem, &marked);
+        let plain = raster::draw(&mem.io, &mem.vram, &scene(vec![square(70, 5000, 31 << 16), slanted(31 << 16)]));
+        assert!(wanted.iter().zip(&plain).filter(|(a, b)| a.color != b.color).count() > 2000);
+        for (at, pixel) in wanted.iter().enumerate() {
+            assert!((0..3).all(|n| pixel.color[n].abs_diff(small[at].color[n]) <= 1), "{at}");
+            // Inside of the object, away from its edges
+            let (x, y) = (at % WIDTH, at / WIDTH);
+            if (22..118).contains(&x) && (22..78).contains(&y) && !(68..72).contains(&x) {
+                let found = large[(y * SCALE as usize + 1) * WIDTH * SCALE as usize + x * SCALE as usize + 1];
+                assert!((0..3).all(|n| (pixel.color[n] as f32 * 255.0 / 63.0 - found[n] as f32).abs() < 6.0), "{x} {y}: {pixel:?} {found:?}");
+            }
+        }
     }
 
     /// Only a graphics card that is late again and again gets less work. It gets

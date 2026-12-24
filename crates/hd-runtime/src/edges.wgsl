@@ -50,9 +50,17 @@ fn brightness(color : vec4f) -> f32 {
     return dot(color, vec4f(0.299, 0.587, 0.114, 1));
 }
 
+// A color further away from the middle between two others.
+fn steep(color : vec4f, least : vec4f, most : vec4f, contrast : f32) -> vec4f {
+    let middle = (least + most) / 2;
+    return clamp(middle + (color - middle) * contrast, least, most);
+}
+
 // The color between the four middle ones of 4x4 pixels, which are in rows.
-// `part` is the way from the first of the middle ones to the next.
-fn between_pixels(pixels : ptr<function, array<vec4f, 16>>, part : vec2f) -> vec4f {
+// `part` is the way from the first of the middle ones to the next. `contrast` is
+// how much steeper the change from one side of an edge to the other is than in a
+// mix: with 1 letters look soft, with more than 2 round lines get corners.
+fn between_pixels(pixels : ptr<function, array<vec4f, 16>>, part : vec2f, contrast : f32) -> vec4f {
     var bright : array<f32, 16>;
     for (var n = 0; n < 16; n++) {
         bright[n] = brightness((*pixels)[n]);
@@ -73,11 +81,16 @@ fn between_pixels(pixels : ptr<function, array<vec4f, 16>>, part : vec2f) -> vec
     let twice = vec2f(changes.x - changes.y, 2 * changes.z);
     let strength = length(twice);
     let clear = strength / (changes.x + changes.y + 0.0001);
-    let line = smoothstep(CLEAR.x, CLEAR.y, clear) * smoothstep(LARGE.x, LARGE.y, sqrt(changes.x + changes.y));
+    let change = smoothstep(LARGE.x, LARGE.y, sqrt(changes.x + changes.y));
+    let line = smoothstep(CLEAR.x, CLEAR.y, clear) * change;
     let middle = array((*pixels)[5], (*pixels)[6], (*pixels)[9], (*pixels)[10]);
+    // No color that none of the nearest pixels has
+    let least = min(min(middle[0], middle[1]), min(middle[2], middle[3]));
+    let most = max(max(middle[0], middle[1]), max(middle[2], middle[3]));
+    let steeper = mix(1.0, contrast, change);
     let plain = plain_mix(middle[0], middle[1], middle[2], middle[3], part);
     if line == 0 {
-        return plain;
+        return steep(plain, least, most, steeper);
     }
     let cosine = select(1.0, twice.x / strength, strength > 0.000001);
     let across = vec2f(sqrt(max(0.5 + 0.5 * cosine, 0)), sqrt(max(0.5 - 0.5 * cosine, 0)) * select(1.0, -1.0, twice.y < 0));
@@ -92,8 +105,5 @@ fn between_pixels(pixels : ptr<function, array<vec4f, 16>>, part : vec2f) -> vec
         sum += (*pixels)[n] * weight;
         weights += weight;
     }
-    // No color that none of the nearest pixels has
-    let least = min(min(middle[0], middle[1]), min(middle[2], middle[3]));
-    let most = max(max(middle[0], middle[1]), max(middle[2], middle[3]));
-    return mix(plain, clamp(sum / weights, least, most), line);
+    return steep(mix(plain, clamp(sum / weights, least, most), line), least, most, steeper);
 }

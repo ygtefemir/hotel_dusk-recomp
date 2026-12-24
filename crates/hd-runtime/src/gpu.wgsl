@@ -441,7 +441,7 @@ fn soft_mix(polygon : Polygon, point : Point, step : f32) -> vec4f {
         for (var k = 0; k < 16; k++) {
             pixels[k] = soft_texel(polygon, n - 1 + vec2i(k % 4, k / 4), point.used);
         }
-        return between_pixels(&pixels, part);
+        return between_pixels(&pixels, part, 1);
     }
     return plain_mix(a, b, c, d, part);
 }

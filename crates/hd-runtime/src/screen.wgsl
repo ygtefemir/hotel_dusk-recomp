@@ -11,6 +11,9 @@
 // The picture as `enlarge` left it
 @group(0) @binding(4) var enlarged : texture_2d<f32>;
 
+// For `between_pixels`: letters and drawings have hard edges
+const CONTRAST = 1.3;
+
 struct Corner {
     @builtin(position) place : vec4f,
     // From 0 to 1, from the top left corner of the picture
@@ -86,7 +89,7 @@ fn enlarge(corner : Corner) -> @location(0) vec4f {
     for (var n = 0; n < 16; n++) {
         pixels[n] = vec4f(color_of(first - 1 + vec2i(n % 4, n / 4), at), 1);
     }
-    return between_pixels(&pixels, part);
+    return between_pixels(&pixels, part, CONTRAST);
 }
 
 // Every plain pixel of the picture stays a sharp square, unless `soft` is on.
