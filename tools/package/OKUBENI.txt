@@ -21,7 +21,7 @@ START, SELECT      Enter, sol Shift    Start, Select
 Kapağı kapatmak    Boşluk              LT
 Mikrofon sesi      M                   R3
 Menü               F1                  Start ve Select birlikte
-Tam ekran          F11                 menüden
+Tam ekran          F11 / Alt+Enter     menüden
 
 Oyun kalemle oynanır. Yön tuşları yürütür, A ya da R yazıyı ilerletir.
 Sağ elle oynarken B, X, Y ve L kullanılmaz.

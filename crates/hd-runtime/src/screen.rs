@@ -107,8 +107,7 @@ impl Screen {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
 
-        // The numbers of a `Shown`: four for the picture, two for its letters
-        let picture = texture(&device, TextureFormat::Rgba32Uint, size, TextureUsages::COPY_DST);
+        let [picture, inks, colors] = inputs(&device, size);
         let pipelines = [("enlarge", ENLARGED), ("show", config.format)].map(|(name, format)| pipeline(&device, name, format));
         let enlarged = texture(&device, ENLARGED, (1, 1), TextureUsages::RENDER_ATTACHMENT);
         let sampler = device.create_sampler(&SamplerDescriptor {
@@ -123,8 +122,6 @@ impl Screen {
             mapped_at_creation : false,
         });
         let large = texture(&device, TextureFormat::Rgba8Unorm, (1, 1), TextureUsages::empty());
-        let inks = texture(&device, TextureFormat::Rg32Uint, size, TextureUsages::COPY_DST);
-        let colors = texture(&device, network::COLORS, size, TextureUsages::COPY_DST);
         let networks = [network::LARGE, network::SMALL].map(|text| Network::new(&device, &queue, text));
         let shapes_size = ((IN_ROW * CELL) as u32, (SLOTS / IN_ROW * CELL) as u32);
         let shapes = texture(&device, TextureFormat::R8Unorm, shapes_size, TextureUsages::COPY_DST);
@@ -167,6 +164,16 @@ impl Screen {
         if width > 0 && height > 0 {
             (self.config.width, self.config.height) = (width, height);
             self.surface.configure(&self.device, &self.config);
+            self.follow_scale();
+        }
+    }
+
+    /// The next pictures have another size.
+    pub fn resize_picture(&mut self, size : (u32, u32)) {
+        if size != (self.picture.width(), self.picture.height()) {
+            [self.picture, self.inks, self.colors] = inputs(&self.device, size);
+            // The networks have to read the new one
+            (self.work_for, self.drawn) = (None, Vec::new());
             self.follow_scale();
         }
     }
@@ -336,6 +343,12 @@ fn begin<'a>(encoder : &'a mut CommandEncoder, view : &TextureView) -> RenderPas
         })],
         ..Default::default()
     })
+}
+
+/// What `Screen::load` fills: the four numbers of a `Shown` for the picture, the
+/// two for its letters, and the plain colors.
+fn inputs(device : &Device, size : (u32, u32)) -> [Texture; 3] {
+    [TextureFormat::Rgba32Uint, TextureFormat::Rg32Uint, network::COLORS].map(|format| texture(device, format, size, TextureUsages::COPY_DST))
 }
 
 /// A picture that a shader can read.

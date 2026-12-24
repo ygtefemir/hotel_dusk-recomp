@@ -21,7 +21,7 @@ START, SELECT      Enter, left Shift   Start, Select
 Close the lid      Space               LT
 Mic sound          M                   R3
 Menu               F1                  Start and Select together
-Full screen        F11                 in the menu
+Full screen        F11 / Alt+Enter     in the menu
 
 The game is played with the pen. The D-pad walks, and A or R go on in a text.
 B, X, Y and L are not used if you play right-handed.

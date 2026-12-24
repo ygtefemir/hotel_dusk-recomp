@@ -33,7 +33,7 @@
     {
       "id": "fullscreen",
       "label": "Full Screen",
-      "help": "F11 switches it in the game.",
+      "help": "F11 or Alt+Enter switches it in the game.",
       "choices": [
         { "label": "Off", "set": { "FULLSCREEN": "no" } },
         { "label": "On", "set": { "FULLSCREEN": "yes" } }
@@ -69,6 +69,13 @@
         { "label": "Off", "set": { "TEXTURES": "no" } }
       ],
       "defaults": { "TEXTURES": "no" }
+    },
+    {
+      "id": "gap",
+      "label": "Gap Between the Pages",
+      "help": "64 is the hinge of the console: pictures across both pages line up.",
+      "slider": { "key": "GAP", "min": 0, "max": 64, "step": 4 },
+      "defaults": { "GAP": "4" }
     },
     {
       "id": "volume",

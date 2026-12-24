@@ -5,7 +5,7 @@
 //! The console is held like a book, turned by 90 degrees: the upper screen is
 //! the left page and the touch screen the right one.
 
-use crate::controls::{Action, Settings};
+use crate::controls::{Action, HINGE, Settings, THIN_GAP};
 use crate::menu::Menu;
 use crate::pad;
 use crate::screen::{Place, Screen};
@@ -29,15 +29,10 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 /// Size of a page, which is a screen on its side.
 const PAGE_WIDTH : usize = HEIGHT;
-const BOOK_WIDTH : usize = 2 * PAGE_WIDTH + GAP;
 const BOOK_HEIGHT : usize = WIDTH;
 
-/// A thin line between the pages. The game places a picture that covers both
-/// pages 256 pixels apart, not 192, and never draws the part behind the hinge
-/// of the console: such pictures only line up with a gap of 64, which is too
-/// wide to look good.
-const GAP : usize = 4;
-const GAP_COLOR : u32 = 0x20_2020;
+/// Of the line between the pages. A wider gap is black like the rest of the window.
+const LINE_COLOR : u32 = 0x20_2020;
 
 /// GBATEK, "DS Video Stuff": 59.8261 pictures per second.
 const FRAME_TIME : Duration = Duration::from_nanos(16_715_113);
@@ -47,23 +42,32 @@ const FRAME_TIME : Duration = Duration::from_nanos(16_715_113);
 const MAX_LATE : Duration = Duration::from_millis(50);
 
 /// The pixel of the console at a place in the book: which screen, x and y.
-/// None between the pages.
-fn console_pixel(x : usize, y : usize) -> Option<(usize, usize, usize)> {
-    let (screen, across) = (x / (PAGE_WIDTH + GAP), x % (PAGE_WIDTH + GAP));
+/// None in the gap between the pages, which is `gap` pixels wide.
+fn console_pixel(x : usize, y : usize, gap : u8) -> Option<(usize, usize, usize)> {
+    let distance = PAGE_WIDTH + gap as usize;
+    let (screen, across) = (x / distance, x % distance);
     (across < PAGE_WIDTH).then_some((screen, WIDTH - 1 - y, across))
 }
 
+fn book_width(gap : u8) -> usize {
+    2 * PAGE_WIDTH + gap as usize
+}
+
+fn book_size(gap : u8) -> (u32, u32) {
+    (book_width(gap) as u32, BOOK_HEIGHT as u32)
+}
+
 /// Both screens as the two pages of a book.
-fn book(screens : &Screens) -> Vec<Shown> {
-    let gap = Shown { color : GAP_COLOR, ..Shown::default() };
-    let pixels = (0..BOOK_HEIGHT).flat_map(|y| (0..BOOK_WIDTH).map(move |x| console_pixel(x, y)));
-    pixels.map(|pixel| pixel.map_or(gap, |(screen, x, y)| screens[screen][y * WIDTH + x])).collect()
+fn book(screens : &Screens, gap : u8) -> Vec<Shown> {
+    let between = Shown { color : if gap <= THIN_GAP { LINE_COLOR } else { 0 }, ..Shown::default() };
+    let pixels = (0..BOOK_HEIGHT).flat_map(|y| (0..book_width(gap)).map(move |x| console_pixel(x, y, gap)));
+    pixels.map(|pixel| pixel.map_or(between, |(screen, x, y)| screens[screen][y * WIDTH + x])).collect()
 }
 
 /// What the pen does if the mouse button is pressed at this place.
-fn pen(x : f32, y : f32) -> Pen {
-    let inside = (0.0..BOOK_WIDTH as f32).contains(&x) && (0.0..BOOK_HEIGHT as f32).contains(&y);
-    let (screen, x, y) = inside.then(|| console_pixel(x as usize, y as usize))??;
+fn pen(x : f32, y : f32, gap : u8) -> Pen {
+    let inside = (0.0..book_width(gap) as f32).contains(&x) && (0.0..BOOK_HEIGHT as f32).contains(&y);
+    let (screen, x, y) = inside.then(|| console_pixel(x as usize, y as usize, gap))??;
     (screen == 1).then_some((x as u8, y as u8))
 }
 
@@ -91,7 +95,7 @@ fn middle(fingers : impl Iterator<Item = (u8, u8)>) -> Pen {
 
 /// Opens and closes the menu.
 const MENU : KeyCode = KeyCode::F1;
-/// Switches between a window and the whole monitor.
+/// Switches between a window and the whole monitor. Alt and Enter do the same.
 const FULL : KeyCode = KeyCode::F11;
 /// Together they do the same as `MENU`.
 const PAD_MENU : [Pad; 2] = [Pad::Start, Pad::Select];
@@ -167,6 +171,7 @@ pub fn run(
         start : Some(Box::new(start)),
         game : None,
         open : None,
+        screens : None,
         mouse : None,
         fingers : Vec::new(),
         keys : Vec::new(),
@@ -198,6 +203,8 @@ struct Book {
     start : Option<Box<dyn FnOnce(Painter) -> Game>>,
     game : Option<Game>,
     open : Option<(Arc<Window>, Screen, Menu)>,
+    /// The last picture, for when the gap changes while the game stands still.
+    screens : Option<Screens>,
     /// In pixels of the window.
     mouse : Option<PhysicalPosition<f64>>,
     /// Where they press, in pixels of the window.
@@ -218,7 +225,7 @@ struct Book {
 impl ApplicationHandler<Event> for Book {
     /// Comes once, when the program may open windows.
     fn resumed(&mut self, events : &ActiveEventLoop) {
-        match open(events) {
+        match open(events, self.settings.gap) {
             Ok((window, screen, painter)) => {
                 apply(&self.settings, &window, &screen, &self.volume);
                 let menu = Menu::new(&window, self.skip.clone());
@@ -268,8 +275,11 @@ impl ApplicationHandler<Event> for Book {
             WindowEvent::RedrawRequested => {
                 // Turning the pages takes a while; the game does not wait for it
                 let screens = self.shared.0.lock().unwrap().screens.take();
-                screens.iter().for_each(|screens| screen.load(&book(screens)));
-                self.is_dark &= screens.is_none();
+                if let Some(screens) = screens {
+                    screen.load(&book(&screens, self.settings.gap));
+                    self.screens = Some(screens);
+                    self.is_dark = false;
+                }
                 let drawing = match menu.is_open {
                     true => Some(menu.draw(window, &mut self.settings)),
                     false => self.is_dark.then(|| menu.note(window, &say!("Oyun hazırlanıyor...", "Getting the game ready..."))),
@@ -302,15 +312,12 @@ impl ApplicationHandler<Event> for Book {
             }
             WindowEvent::KeyboardInput { event : key, .. } => {
                 let PhysicalKey::Code(code) = key.physical_key else { return };
-                self.keys.retain(|held| *held != code);
-                if key.state.is_pressed() {
-                    self.keys.push(code);
-                }
-                if code == MENU && key.state.is_pressed() && !key.repeat {
-                    menu.set_open(!menu.is_open);
-                }
-                if code == FULL && key.state.is_pressed() && !key.repeat {
-                    self.settings.full ^= true;
+                if !key.repeat {
+                    let fills = key_changed(&mut self.keys, code, key.state.is_pressed());
+                    self.settings.full ^= fills;
+                    if code == MENU && key.state.is_pressed() {
+                        menu.set_open(!menu.is_open);
+                    }
                 }
             }
             // Other windows get to know when the keys go up
@@ -332,7 +339,7 @@ impl Book {
         let Some((window, screen, _)) = &self.open else { return };
         let (place, size) = (screen.place(), window.inner_size());
         // It begins in the middle of the page that feels the pen
-        let start = (PAGE_WIDTH as f32 * 1.5 + GAP as f32, BOOK_HEIGHT as f32 / 2.0);
+        let start = (PAGE_WIDTH as f32 * 1.5 + self.settings.gap as f32, BOOK_HEIGHT as f32 / 2.0);
         let start = PhysicalPosition::new(place.left + start.0 * place.scale, place.top + start.1 * place.scale).cast();
         let at = steered(self.mouse.unwrap_or(start), motion.map(|part| part * PEN_SPEED * place.scale), size);
         self.mouse = Some(at);
@@ -375,6 +382,10 @@ impl Book {
             apply(&self.settings, window, screen, &self.volume);
             menu.set_error(self.settings.save(&self.path).err());
         }
+        if self.settings.gap != old.gap {
+            screen.resize_picture(book_size(self.settings.gap));
+            self.screens.iter().for_each(|screens| screen.load(&book(screens, self.settings.gap)));
+        }
         // Nothing that was pressed for the menu may reach the game
         if menu.is_open || was_open {
             self.fingers.clear();
@@ -390,7 +401,7 @@ impl Book {
         let place = screen.place();
         let pen = middle(self.fingers.iter().filter_map(|(_, at)| {
             let (x, y) = in_book(*at, place);
-            pen(x, y)
+            pen(x, y, self.settings.gap)
         }));
         let mut shared = self.shared.0.lock().unwrap();
         shared.input = Input { pen, ..input(&held) };
@@ -407,6 +418,19 @@ fn apply(settings : &Settings, window : &Window, screen : &Screen, volume : &Vol
         // On the monitor where the window is
         window.set_fullscreen(settings.full.then_some(Fullscreen::Borderless(None)));
     }
+}
+
+/// Keeps the keys that are held. Returns whether this one switches between a
+/// window and the whole monitor; then it does nothing in the game, where Enter
+/// is a button.
+fn key_changed(keys : &mut Vec<KeyCode>, code : KeyCode, is_down : bool) -> bool {
+    let has_alt = keys.iter().any(|key| matches!(key, KeyCode::AltLeft | KeyCode::AltRight));
+    let fills = is_down && (code == FULL || has_alt && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter));
+    keys.retain(|held| *held != code);
+    if is_down && !fills {
+        keys.push(code);
+    }
+    fills
 }
 
 /// What the held keys and buttons do.
@@ -451,9 +475,9 @@ fn press(fingers : &mut Vec<(Finger, PhysicalPosition<f64>)>, finger : Finger, a
 }
 
 /// Opens the window in the middle of the monitor, as large as four fifths of
-/// it.
-fn open(events : &ActiveEventLoop) -> Result<(Arc<Window>, Screen, Painter), String> {
-    let book = (BOOK_WIDTH as u32, BOOK_HEIGHT as u32);
+/// it. The pages are `gap` pixels apart.
+fn open(events : &ActiveEventLoop, gap : u8) -> Result<(Arc<Window>, Screen, Painter), String> {
+    let (book, widest) = (book_size(gap), book_size(HINGE));
     let monitor = events.primary_monitor().or_else(|| events.available_monitors().next()).ok_or("monitör yok")?;
     let room = monitor.size();
     let scale = crate::screen::place(book, (room.width * 4 / 5, room.height * 4 / 5)).scale.max(1.0);
@@ -461,7 +485,7 @@ fn open(events : &ActiveEventLoop) -> Result<(Arc<Window>, Screen, Painter), Str
     let options = Window::default_attributes()
         .with_title("Hotel Dusk")
         .with_inner_size(size)
-        .with_min_inner_size(PhysicalSize::new(book.0, book.1))
+        .with_min_inner_size(PhysicalSize::new(widest.0, widest.1))
         .with_visible(false);
     let window = Arc::new(events.create_window(options).map_err(|e| e.to_string())?);
     let middle = |start : i32, room : u32, size : u32| start + (room as i32 - size as i32) / 2;
@@ -507,7 +531,7 @@ pub fn save_picture(path : String, frame : u32) -> Output {
     let mut count = 0;
     Box::new(move |screens| {
         count += 1;
-        if count == frame && let Err(error) = std::fs::write(&path, bmp(&book(screens))) {
+        if count == frame && let Err(error) = std::fs::write(&path, bmp(&book(screens, THIN_GAP))) {
             eprintln!("{path} yazılamadı: {error}");
         }
         Input::default()
@@ -521,7 +545,8 @@ fn bmp(picture : &[Shown]) -> Vec<u8> {
     let mut file = b"BM".to_vec();
     let mut put = |value : u32| file.extend(value.to_le_bytes());
     // File header, then BITMAPINFOHEADER; a negative height means top to bottom
-    let sizes = [HEADERS + size, 0, HEADERS, 40, BOOK_WIDTH as u32, (BOOK_HEIGHT as u32).wrapping_neg()];
+    let width = picture.len() / BOOK_HEIGHT;
+    let sizes = [HEADERS + size, 0, HEADERS, 40, width as u32, (BOOK_HEIGHT as u32).wrapping_neg()];
     sizes.into_iter().chain([32 << 16 | 1, 0, size, 0, 0, 0, 0]).for_each(&mut put);
     picture.iter().map(|pixel| pixel.color).for_each(put);
     file
@@ -536,20 +561,24 @@ mod tests {
     }
 
     /// The pen lands on the pixel that is drawn under the mouse, and only on
-    /// the right page.
+    /// the right page, with any gap.
     #[test]
     fn pen_matches_the_picture() {
         let screen = |n : u32| (0..(WIDTH * HEIGHT) as u32).map(|at| shown(n << 16 | at)).collect::<Vec<_>>();
-        let picture = book(&[screen(0), screen(1)]);
-        let right = PAGE_WIDTH + GAP;
-        for (x, y) in [(right, 0), (BOOK_WIDTH - 1, 255), (right + 58, 100)] {
-            let (pen_x, pen_y) = pen(x as f32 + 0.5, y as f32 + 0.5).unwrap();
-            assert_eq!(picture[y * BOOK_WIDTH + x].color, (1 << 16) + pen_y as u32 * 256 + pen_x as u32);
+        for (gap, line) in [(THIN_GAP, Some(LINE_COLOR)), (0, None), (HINGE, Some(0))] {
+            let picture = book(&[screen(0), screen(1)], gap);
+            let (width, right) = (book_width(gap), PAGE_WIDTH + gap as usize);
+            assert_eq!(picture.len(), width * BOOK_HEIGHT);
+            for (x, y) in [(right, 0), (width - 1, 255), (right + 58, 100)] {
+                let (pen_x, pen_y) = pen(x as f32 + 0.5, y as f32 + 0.5, gap).unwrap();
+                assert_eq!(picture[y * width + x].color, (1 << 16) + pen_y as u32 * 256 + pen_x as u32);
+            }
+            // The top left corner of the console is at the bottom left of a page
+            assert_eq!((pen(right as f32, 255.0, gap), picture[255 * width].color), (Some((0, 0)), 0));
+            let outside = [(right as f32 - 0.1, 10.0), (-1.0, 10.0), (width as f32, 10.0), (right as f32 + 8.0, 256.0)];
+            assert_eq!(outside.map(|(x, y)| pen(x, y, gap)), [None; 4]);
+            line.into_iter().for_each(|color| assert_eq!([picture[PAGE_WIDTH].color, picture[right - 1].color], [color; 2]));
         }
-        // The top left corner of the console is at the bottom left of a page
-        assert_eq!((pen(right as f32, 255.0), picture[255 * BOOK_WIDTH].color), (Some((0, 0)), 0));
-        let outside = [(right as f32 - 0.1, 10.0), (-1.0, 10.0), (BOOK_WIDTH as f32, 10.0), (right as f32 + 8.0, 256.0)];
-        assert_eq!(outside.map(|(x, y)| pen(x, y)), [None; 4]);
     }
 
     /// Two fingers feel like one in the middle, and each can be lifted alone.
@@ -615,6 +644,19 @@ mod tests {
         assert_eq!(game.join().unwrap().buttons, 5);
     }
 
+    /// Alt and Enter fill the monitor, and Enter does not reach the game, also if
+    /// Alt goes up first. Without Alt it does.
+    #[test]
+    fn alt_and_enter() {
+        use KeyCode::{AltLeft, Enter, F11, KeyW};
+        let mut keys = Vec::new();
+        let steps = [(KeyW, true), (AltLeft, true), (Enter, true), (AltLeft, false), (Enter, false), (F11, true)];
+        assert_eq!(steps.map(|(key, is_down)| key_changed(&mut keys, key, is_down)), [false, false, true, false, false, true]);
+        assert_eq!(keys, [KeyW]);
+        assert!(!key_changed(&mut keys, Enter, true));
+        assert_eq!(keys, [KeyW, Enter]);
+    }
+
     /// Several keys work together, also with the gamepad; one without an action
     /// does nothing.
     #[test]
@@ -638,14 +680,16 @@ mod tests {
         let start = Instant::now();
         assert!((0..6).all(|_| output(&screens) == input));
         assert!(start.elapsed() >= 5 * FRAME_TIME);
-        let picture = book(&shared.0.lock().unwrap().screens.take().unwrap());
-        assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH + GAP]], [1, 2].map(shown));
+        let picture = book(&shared.0.lock().unwrap().screens.take().unwrap(), 0);
+        assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH]], [1, 2].map(shown));
     }
 
     /// The size fields of the file are right.
     #[test]
     fn bmp_size() {
-        let file = bmp(&vec![shown(0); BOOK_WIDTH * BOOK_HEIGHT]);
-        assert_eq!((file.len(), &file[2..6]), (54 + BOOK_WIDTH * BOOK_HEIGHT * 4, &(file.len() as u32).to_le_bytes()[..]));
+        let pixels = book_width(THIN_GAP) * BOOK_HEIGHT;
+        let file = bmp(&vec![shown(0); pixels]);
+        assert_eq!(&file[18..22], &(book_width(THIN_GAP) as u32).to_le_bytes()[..]);
+        assert_eq!((file.len(), &file[2..6]), (54 + pixels * 4, &(file.len() as u32).to_le_bytes()[..]));
     }
 }

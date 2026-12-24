@@ -32,7 +32,7 @@ the right page.
 | Close the lid | Space | LT |
 | Mic sound (blowing) | M | R3 |
 | Menu | F1 | Start and Select together |
-| Full screen | F11 | in the menu |
+| Full screen | F11 or Alt+Enter | in the menu |
 
 The game is played with the pen. The D-pad walks, and A or R go on in a text.
 B, X, Y and L are not used if you play right-handed.
@@ -66,6 +66,8 @@ Saved games and settings are in the folder `data` next to the program.
   for it gets a simpler method by itself.
 - The F1 menu has a switch for that, and two more that are off at first: smooth
   text, and smooth textures in the 3D scenes.
+- The gap between the two pages can be changed in the F1 menu, from 0 to 64. A few
+  pictures cover both pages; with 64, the hinge of the console, they line up.
 - The camera stands still where it shook a little on the console.
 - The text, the puzzles and the speed are the same.
 

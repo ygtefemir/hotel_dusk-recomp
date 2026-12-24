@@ -201,7 +201,12 @@ impl Page {
             ui.checkbox(&mut settings.sharp, say!("Karakterleri ve çizimleri keskinleştir", "Sharpen people and drawings"));
             ui.checkbox(&mut settings.text, say!("Yazıları yumuşat", "Smooth text"));
             ui.checkbox(&mut settings.soft, say!("3D dokuları yumuşat", "Smooth 3D textures"));
-            ui.checkbox(&mut settings.full, say!("Tam ekran (F11)", "Full screen (F11)"));
+            ui.checkbox(&mut settings.full, say!("Tam ekran (F11 ya da Alt+Enter)", "Full screen (F11 or Alt+Enter)"));
+            ui.horizontal(|ui| {
+                ui.label(say!("Sayfaların arası", "Gap between the pages"));
+                ui.add(Slider::new(&mut settings.gap, 0..=controls::HINGE));
+                ui.weak(say!("64: iki sayfaya yayılan resimler hizalanır", "64: pictures across both pages line up"));
+            });
             ui.horizontal(|ui| {
                 ui.label(say!("Ses", "Volume"));
                 ui.add(Slider::new(&mut settings.volume, 0..=100).prefix(say!("%", "")).suffix(say!("", "%")));
@@ -377,7 +382,7 @@ mod tests {
         player.click("3D dokuları yumuşat", 0);
         player.click("Karakterleri ve çizimleri keskinleştir", 0);
         player.click("Yazıları yumuşat", 0);
-        player.click("Tam ekran (F11)", 0);
+        player.click("Tam ekran (F11 ya da Alt+Enter)", 0);
         assert!(player.settings.soft && !player.settings.sharp && player.settings.text && player.settings.full);
         player.click("değiştir", 0);
         player.click("vazgeç", 0);

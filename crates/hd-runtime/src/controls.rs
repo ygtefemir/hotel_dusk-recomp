@@ -65,8 +65,16 @@ const SOFT : &str = "TEXTURES";
 const SHARP : &str = "DRAWINGS";
 const TEXT : &str = "TEXT";
 const FULL : &str = "FULLSCREEN";
+const GAP : &str = "GAP";
 const VOLUME : &str = "VOLUME";
 const LANGUAGE : &str = "LANGUAGE";
+/// The width of the gap between the two pages at first, in pixels of the console:
+/// a thin line.
+pub const THIN_GAP : u8 = 4;
+/// The game places a picture that covers both pages 256 pixels apart, not 192,
+/// and never draws the part behind the hinge of the console. Such pictures line
+/// up with this gap.
+pub const HINGE : u8 = 64;
 /// Begins the lines for the gamepad.
 const PAD : &str = "PAD ";
 
@@ -206,6 +214,8 @@ pub struct Settings {
     pub text : bool,
     /// Whether the window covers the whole monitor.
     pub full : bool,
+    /// Between the pages, from 0 to `HINGE`.
+    pub gap : u8,
     /// In percent.
     pub volume : u8,
     /// The language of the menu.
@@ -221,6 +231,7 @@ impl Default for Settings {
             sharp : true,
             text : false,
             full : false,
+            gap : THIN_GAP,
             volume : 100,
             english : language::is_english(),
         }
@@ -297,6 +308,7 @@ impl Settings {
                 SHARP => settings.sharp = word != "no",
                 TEXT => settings.text = word == "yes",
                 FULL => settings.full = word == "yes",
+                GAP => settings.gap = word.parse().map_or(settings.gap, |gap : u8| gap.min(HINGE)),
                 VOLUME => settings.volume = word.parse().map_or(settings.volume, |volume : u8| volume.min(100)),
                 // Everything else is the language of the PC
                 LANGUAGE if ["en", "tr"].contains(&word) => settings.english = word == "en",
@@ -329,7 +341,7 @@ impl Settings {
         let pads = LIST.iter().zip(&self.pads).map(|((name, ..), pad)| format!("{PAD}{name} = {pad:?}\n"));
         let [soft, sharp, text, full] = [self.soft, self.sharp, self.text, self.full].map(|on| if on { "yes" } else { "no" });
         let language = if self.english { "en" } else { "tr" };
-        let rest = format!("{SOFT} = {soft}\n{SHARP} = {sharp}\n{TEXT} = {text}\n{FULL} = {full}\n{VOLUME} = {}\n{LANGUAGE} = {language}\n", self.volume);
+        let rest = format!("{SOFT} = {soft}\n{SHARP} = {sharp}\n{TEXT} = {text}\n{FULL} = {full}\n{GAP} = {}\n{VOLUME} = {}\n{LANGUAGE} = {language}\n", self.gap, self.volume);
         [LAYOUT.to_string()].into_iter().chain(keys).chain(pads).chain([rest]).collect()
     }
 }
@@ -399,7 +411,7 @@ mod tests {
     /// What is written is read back, also after keys have changed places.
     #[test]
     fn file() {
-        let mut settings = Settings { soft : true, sharp : false, text : true, full : true, volume : 35, english : true, ..Settings::default() };
+        let mut settings = Settings { soft : true, sharp : false, text : true, full : true, gap : 0, volume : 35, english : true, ..Settings::default() };
         settings.set_pad(0, Pad::RightThumb);
         settings.set_pad(3, Pad::East);
         settings.set_key(3, Key::new(KeyCode::Quote, Some('i')).unwrap());
@@ -415,6 +427,7 @@ mod tests {
         let odd = Settings::read("VOLUME = 101\nPAD A = Mode\nPAD C = South\nPAD B = South\n");
         assert_eq!((odd.volume, odd.pads[..2].to_vec()), (100, vec![Pad::East, Pad::South]));
         assert_eq!(Settings::read("VOLUME = -1\n").volume, 100);
+        assert_eq!(["", "GAP = 65", "GAP = x"].map(|text| Settings::read(text).gap), [THIN_GAP, HINGE, THIN_GAP]);
         assert_eq!(["en", "tr", "auto"].map(|word| Settings::read(&format!("LANGUAGE = {word}")).english), [true, false, false]);
     }
 
