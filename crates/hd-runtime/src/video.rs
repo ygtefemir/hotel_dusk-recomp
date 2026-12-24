@@ -1168,7 +1168,8 @@ mod tests {
         let mut screen = [Shown::default(); WIDTH];
         let view = view(&mem, 0, 11);
         view.show(&view.compose(true), &mut screen);
-        assert_eq!([23, 24, 25, 26, 27].map(|x| screen[x].origin.letter), [0, 0x314, 0x315, 0x316, 0]);
+        use crate::origin::IS_SET;
+        assert_eq!([23, 24, 25, 26, 27].map(|x| screen[x].origin.letter & !IS_SET), [0, 0x314, 0x315, 0x316, 0]);
         assert_eq!((screen[24].color, screen[24].origin.letter_colors()[1], screen[25].color), (0x0000FF, [63, 0, 0], 0x0000FF));
         // Two colors, or turned: not a letter
         mem.write32(OBJECT_TILES + 0x20 + 4, 0x0201_0000);

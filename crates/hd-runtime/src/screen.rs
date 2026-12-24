@@ -118,7 +118,7 @@ impl Screen {
         });
         let settings = device.create_buffer(&BufferDescriptor {
             label : None,
-            size : 4,
+            size : 8,
             usage : BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation : false,
         });
@@ -155,11 +155,11 @@ impl Screen {
         (size(self.picture.width()), size(self.picture.height()))
     }
 
-    /// Whether pixels are squares: `soft` is for the textures of 3D scenes,
-    /// `sharp` for 2D pictures and letters.
-    pub fn set_smooth(&self, soft : bool, sharp : bool) {
+    /// What is drawn smoothly instead of with square pixels: the textures of 3D
+    /// scenes, 2D pictures, and letters.
+    pub fn set_smooth(&self, soft : bool, sharp : bool, text : bool) {
         let mut shared = self.shared.lock().unwrap();
-        (shared.soft, shared.sharp) = (soft, sharp);
+        (shared.soft, shared.sharp, shared.text) = (soft, sharp, text);
     }
 
     /// The window has another size now. It is 0 while the window is minimized.
@@ -262,11 +262,12 @@ impl Screen {
         };
         let view = target.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let (drawing, spared) = {
+        let (drawing, spared, text) = {
             let shared = self.shared.lock().unwrap();
-            (shared.drawing(), shared.spared)
+            (shared.drawing(), shared.spared, shared.text)
         };
-        self.queue.write_buffer(&self.settings, 0, &drawing.to_le_bytes());
+        let settings = [drawing, text as u32].map(u32::to_le_bytes);
+        self.queue.write_buffer(&self.settings, 0, settings.as_flattened());
         if drawing == 2 {
             let enlarged = self.enlarged.create_view(&Default::default());
             self.draw_picture(&mut begin(&mut encoder, &enlarged), 0, &self.enlarged);

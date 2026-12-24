@@ -41,24 +41,34 @@
       "defaults": { "FULLSCREEN": "no" }
     },
     {
-      "id": "sharp",
-      "label": "Sharp Drawings and Text",
+      "id": "drawings",
+      "label": "Sharp People and Drawings",
       "help": "Off shows the pixels of the console.",
       "choices": [
-        { "label": "On", "set": { "SHARP": "yes" } },
-        { "label": "Off", "set": { "SHARP": "no" } }
+        { "label": "On", "set": { "DRAWINGS": "yes" } },
+        { "label": "Off", "set": { "DRAWINGS": "no" } }
       ],
-      "defaults": { "SHARP": "yes" }
+      "defaults": { "DRAWINGS": "yes" }
     },
     {
-      "id": "smooth",
+      "id": "text",
+      "label": "Smooth Text",
+      "help": "Off shows the pixels of the console.",
+      "choices": [
+        { "label": "On", "set": { "TEXT": "yes" } },
+        { "label": "Off", "set": { "TEXT": "no" } }
+      ],
+      "defaults": { "TEXT": "no" }
+    },
+    {
+      "id": "textures",
       "label": "Smooth 3D Textures",
       "help": "Off shows the pixels of the console.",
       "choices": [
-        { "label": "On", "set": { "SMOOTH": "yes" } },
-        { "label": "Off", "set": { "SMOOTH": "no" } }
+        { "label": "On", "set": { "TEXTURES": "yes" } },
+        { "label": "Off", "set": { "TEXTURES": "no" } }
       ],
-      "defaults": { "SMOOTH": "no" }
+      "defaults": { "TEXTURES": "no" }
     },
     {
       "id": "volume",

@@ -66,8 +66,10 @@ pub struct Large {
     pub scale : u32,
     /// Mix the pixels of textures in 3D scenes, so that they are no squares.
     pub soft : bool,
-    /// Draw the lines of 2D pictures and the letters smoothly.
+    /// Draw the lines of 2D pictures smoothly.
     pub sharp : bool,
+    /// Draw letters as smooth lines.
+    pub text : bool,
     /// What a slow graphics card does not have to do.
     pub spared : Spared,
     /// The large pictures, by their number in `Origins`.
@@ -271,10 +273,11 @@ impl Painter {
         }
     }
 
-    /// The letters for the window. None if pixels stay squares there.
+    /// The letters for the window. None if it does not need them: they are also
+    /// kept apart from smooth drawings, which would change them, too.
     pub fn with_letters<T>(&self, work : impl FnOnce(&mut Letters) -> T) -> Option<T> {
         let mut shared = self.shared.lock().unwrap();
-        shared.sharp.then(|| work(&mut shared.letters))
+        (shared.sharp || shared.text).then(|| work(&mut shared.letters))
     }
 
     /// Begins to draw the same as `raster::draw`, if nothing is `missing`. The

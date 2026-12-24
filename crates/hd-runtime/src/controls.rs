@@ -58,9 +58,12 @@ const OLD_KEYS : [(usize, KeyCode); 4] = [(0, KeyCode::KeyX), (2, KeyCode::KeyS)
 /// This line in a file says that it is newer.
 const LAYOUT : &str = "LAYOUT = 2\n";
 
-/// The lines of the file for the other settings.
-const SOFT : &str = "SMOOTH";
-const SHARP : &str = "SHARP";
+/// The lines of the file for the other settings. Older versions had SMOOTH and
+/// SHARP instead of the first three; these are not read, so that everybody begins
+/// with the new defaults.
+const SOFT : &str = "TEXTURES";
+const SHARP : &str = "DRAWINGS";
+const TEXT : &str = "TEXT";
 const FULL : &str = "FULLSCREEN";
 const VOLUME : &str = "VOLUME";
 const LANGUAGE : &str = "LANGUAGE";
@@ -197,8 +200,10 @@ pub struct Settings {
     pads : [Pad; ACTIONS],
     /// Whether the pixels of textures in 3D scenes are mixed or stay squares.
     pub soft : bool,
-    /// Whether 2D pictures and letters have smooth lines or square pixels.
+    /// Whether 2D pictures, like the people, have smooth lines or square pixels.
     pub sharp : bool,
+    /// The same for letters.
+    pub text : bool,
     /// Whether the window covers the whole monitor.
     pub full : bool,
     /// In percent.
@@ -214,6 +219,7 @@ impl Default for Settings {
             pads : LIST.map(|(.., pad)| pad),
             soft : false,
             sharp : true,
+            text : false,
             full : false,
             volume : 100,
             english : language::is_english(),
@@ -289,6 +295,7 @@ impl Settings {
             match name {
                 SOFT => settings.soft = word == "yes",
                 SHARP => settings.sharp = word != "no",
+                TEXT => settings.text = word == "yes",
                 FULL => settings.full = word == "yes",
                 VOLUME => settings.volume = word.parse().map_or(settings.volume, |volume : u8| volume.min(100)),
                 // Everything else is the language of the PC
@@ -320,9 +327,9 @@ impl Settings {
             format!("{name} = {:?}{letter}\n", key.code)
         });
         let pads = LIST.iter().zip(&self.pads).map(|((name, ..), pad)| format!("{PAD}{name} = {pad:?}\n"));
-        let [soft, sharp, full] = [self.soft, self.sharp, self.full].map(|on| if on { "yes" } else { "no" });
+        let [soft, sharp, text, full] = [self.soft, self.sharp, self.text, self.full].map(|on| if on { "yes" } else { "no" });
         let language = if self.english { "en" } else { "tr" };
-        let rest = format!("{SOFT} = {soft}\n{SHARP} = {sharp}\n{FULL} = {full}\n{VOLUME} = {}\n{LANGUAGE} = {language}\n", self.volume);
+        let rest = format!("{SOFT} = {soft}\n{SHARP} = {sharp}\n{TEXT} = {text}\n{FULL} = {full}\n{VOLUME} = {}\n{LANGUAGE} = {language}\n", self.volume);
         [LAYOUT.to_string()].into_iter().chain(keys).chain(pads).chain([rest]).collect()
     }
 }
@@ -392,7 +399,7 @@ mod tests {
     /// What is written is read back, also after keys have changed places.
     #[test]
     fn file() {
-        let mut settings = Settings { soft : true, sharp : false, full : true, volume : 35, english : true, ..Settings::default() };
+        let mut settings = Settings { soft : true, sharp : false, text : true, full : true, volume : 35, english : true, ..Settings::default() };
         settings.set_pad(0, Pad::RightThumb);
         settings.set_pad(3, Pad::East);
         settings.set_key(3, Key::new(KeyCode::Quote, Some('i')).unwrap());
@@ -401,10 +408,10 @@ mod tests {
         settings.set_key(5, Key::new(KeyCode::Equal, Some('=')).unwrap());
         assert_eq!(Settings::read(&settings.write()), settings);
         assert_eq!(Settings::read(""), Settings::default());
-        // Unknown names, a key of the menu, and one key for two actions
-        let odd = Settings::read("C = KeyG\nA = F1\nB\nX = KeyG\r\nY = KeyG\n = \n");
+        // Old and unknown names, a key of the menu, and one key for two actions
+        let odd = Settings::read("SMOOTH = yes\nSHARP = no\nC = KeyG\nA = F1\nB\nX = KeyG\r\nY = KeyG\n = \n");
         assert_eq!(codes(&odd)[..4], [KeyCode::KeyX, KeyCode::KeyZ, KeyCode::KeyA, KeyCode::KeyG]);
-        assert!(!odd.soft && odd.sharp && !odd.full && odd.volume == 100);
+        assert!(!odd.soft && odd.sharp && !odd.text && !odd.full && odd.volume == 100);
         let odd = Settings::read("VOLUME = 101\nPAD A = Mode\nPAD C = South\nPAD B = South\n");
         assert_eq!((odd.volume, odd.pads[..2].to_vec()), (100, vec![Pad::East, Pad::South]));
         assert_eq!(Settings::read("VOLUME = -1\n").volume, 100);

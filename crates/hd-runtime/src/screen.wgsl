@@ -7,7 +7,7 @@
 @group(0) @binding(2) var blend : sampler;
 // 0: every pixel stays a square, 1: the four nearest are mixed, 2: the picture
 // is enlarged with `between_pixels` of edges.wgsl, 3: with a network of network.rs
-@group(0) @binding(3) var<uniform> soft : u32;
+@group(0) @binding(3) var<uniform> settings : Settings;
 // The picture as `enlarge` or the network left it
 @group(0) @binding(4) var enlarged : texture_2d<f32>;
 // For each pixel: which place of which letter is over it (`letter` and
@@ -23,6 +23,12 @@ const SIZE = 16.0;
 
 // For `between_pixels`: letters and drawings have hard edges
 const CONTRAST = 1.3;
+
+struct Settings {
+    soft : u32,
+    // Whether letters are smooth lines, or squares like on the console
+    has_smooth_text : u32,
+}
 
 struct Corner {
     @builtin(position) place : vec4f,
@@ -110,21 +116,48 @@ fn enlarge(corner : Corner) -> @location(0) vec4f {
     return between_pixels(&pixels, part, CONTRAST);
 }
 
+// A place near the corner `border` of four pixels: how much of its color comes
+// from the right two, and how much from the lower two. They mix in a strip that
+// is `width` wide, half of it on each side of the border.
+fn second_share(at : vec2f, border : vec2f, width : vec2f) -> vec2f {
+    return clamp((at - border) / width + 0.5, vec2f(0), vec2f(1));
+}
+
+// Draws the pixels that letters have on the console over the color.
+fn with_square_letter(color : vec3f, at : vec2f, size : vec2f) -> vec4f {
+    let border = round(at);
+    let second = second_share(at, border, size);
+    let last = vec2i(textureDimensions(inks)) - 1;
+    var result = color;
+    for (var n = 0; n < 4; n++) {
+        let side = vec2i(n & 1, n >> 1);
+        let weights = select(1 - second, second, side == vec2i(1));
+        let ink = textureLoad(inks, clamp(vec2i(border) - 1 + side, vec2i(0), last), 0);
+        if ink.x >> 31 == 1 {
+            result += (unpack_parts(ink.y) - color) * weights.x * weights.y;
+        }
+    }
+    return vec4f(result, 1);
+}
+
 // Draws the letter at a place over the color, if there is one. A pixel of the
-// window is `size` pixels of the picture wide.
-fn with_letter(color : vec3f, at : vec2f, size : f32) -> vec4f {
+// window is `size` pixels of the picture wide and high.
+fn with_letter(color : vec3f, at : vec2f, size : vec2f) -> vec4f {
+    if settings.has_smooth_text == 0 {
+        return with_square_letter(color, at, size);
+    }
     let pixel = vec2i(floor(at));
     let ink = textureLoad(inks, pixel, 0);
     if ink.x == 0 {
         return vec4f(color, 1);
     }
-    let slot = (ink.x >> 8) - 1;
+    let slot = (ink.x >> 8 & 0xFFFF) - 1;
     let middle = vec2f(f32(ink.x & 0xF), f32(ink.x >> 4 & 0xF)) + 0.5;
     let place = middle + turned(at - vec2f(pixel) - 0.5);
     let corner = vec2f(f32(slot % IN_ROW), f32(slot / IN_ROW)) * SIZE;
     let all = vec2f(textureDimensions(shapes)) / f32(textureDimensions(shapes).x) * SIZE * IN_ROW;
     let inside = textureSampleLevel(shapes, blend, (corner + place) / all, 0).r * 2 - 1;
-    return vec4f(mix(color, unpack_parts(ink.y), clamp(inside / size + 0.5, 0, 1)), 1);
+    return vec4f(mix(color, unpack_parts(ink.y), clamp(inside / size.x + 0.5, 0, 1)), 1);
 }
 
 // The color of `enlarged` at a place from 0 to 1. A curve through four pixels in
@@ -157,13 +190,13 @@ fn show(corner : Corner) -> @location(0) vec4f {
     let border = round(at);
     let pixel = vec2i(border);
     let window_pixel = fwidth(at);
-    let mixed = soft != 0 && !all_large(pixel - 1);
-    if mixed && soft == 2 {
-        return with_letter(textureSampleLevel(enlarged, blend, corner.at, 0).rgb, at, window_pixel.x);
+    let mixed = settings.soft != 0 && !all_large(pixel - 1);
+    if mixed && settings.soft == 2 {
+        return with_letter(textureSampleLevel(enlarged, blend, corner.at, 0).rgb, at, window_pixel);
     }
     let width = select(window_pixel, vec2f(1), mixed);
-    let second = clamp((at - border) / width + 0.5, vec2f(0), vec2f(1));
-    let has_drawing = mixed && soft == 3;
+    let second = second_share(at, border, width);
+    let has_drawing = mixed && settings.soft == 3;
     var drawing = vec3f(0);
     if has_drawing {
         drawing = curve(corner.at);
@@ -182,5 +215,5 @@ fn show(corner : Corner) -> @location(0) vec4f {
             }
         }
     }
-    return with_letter(color, at, window_pixel.x);
+    return with_letter(color, at, window_pixel);
 }

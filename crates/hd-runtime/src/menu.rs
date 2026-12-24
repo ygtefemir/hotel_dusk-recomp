@@ -198,7 +198,8 @@ impl Page {
                 "To push two things together: hold the second finger on one, press the pen on the other and move the pen."
             ));
             ui.separator();
-            ui.checkbox(&mut settings.sharp, say!("Çizimleri ve yazıları keskinleştir", "Sharpen drawings and text"));
+            ui.checkbox(&mut settings.sharp, say!("Karakterleri ve çizimleri keskinleştir", "Sharpen people and drawings"));
+            ui.checkbox(&mut settings.text, say!("Yazıları yumuşat", "Smooth text"));
             ui.checkbox(&mut settings.soft, say!("3D dokuları yumuşat", "Smooth 3D textures"));
             ui.checkbox(&mut settings.full, say!("Tam ekran (F11)", "Full screen (F11)"));
             ui.horizontal(|ui| {
@@ -374,14 +375,15 @@ mod tests {
     fn other_buttons() {
         let mut player = Player::default();
         player.click("3D dokuları yumuşat", 0);
-        player.click("Çizimleri ve yazıları keskinleştir", 0);
+        player.click("Karakterleri ve çizimleri keskinleştir", 0);
+        player.click("Yazıları yumuşat", 0);
         player.click("Tam ekran (F11)", 0);
-        assert!(player.settings.soft && !player.settings.sharp && player.settings.full);
+        assert!(player.settings.soft && !player.settings.sharp && player.settings.text && player.settings.full);
         player.click("değiştir", 0);
         player.click("vazgeç", 0);
         assert_eq!(player.page.waiting, None);
         player.click("Varsayılana dön", 0);
-        assert!(player.settings.full && !player.settings.soft && player.settings.sharp && !player.closed);
+        assert!(player.settings.full && !player.settings.soft && player.settings.sharp && !player.settings.text && !player.closed);
         player.click("English", 0);
         assert!(player.settings.english);
         player.click("Kapat (F1)", 0);

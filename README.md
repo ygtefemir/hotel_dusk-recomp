@@ -59,13 +59,13 @@ Saved games and settings are in the folder `data` next to the program.
 
 ## What is different from the console
 
-- The 3D scenes are drawn by the graphics card in the size of the window, with
-  smooth textures if you like.
+- The 3D scenes are drawn by the graphics card in the size of the window.
 - The drawings of the people and other 2D pictures are redrawn for large screens
   by a small neural network from
-  [Anime4K](https://github.com/bloc97/Anime4K), and the letters of the text are
-  drawn as smooth lines. Both can be turned off in the F1 menu. A graphics card
-  that is too slow for the network gets a simpler method by itself.
+  [Anime4K](https://github.com/bloc97/Anime4K). A graphics card that is too slow
+  for it gets a simpler method by itself.
+- The F1 menu has a switch for that, and two more that are off at first: smooth
+  text, and smooth textures in the 3D scenes.
 - The camera stands still where it shook a little on the console.
 - The text, the puzzles and the speed are the same.
 
