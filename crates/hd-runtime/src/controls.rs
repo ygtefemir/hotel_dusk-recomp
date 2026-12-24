@@ -30,12 +30,12 @@ pub const ACTIONS : usize = 16;
 /// A button for a direction is the one that points there while the console is
 /// held like a book, so the key "up" presses "right".
 const LIST : [(&str, &str, Action, KeyCode, Pad); ACTIONS] = [
-    ("A", "A", Action::Button(1 << 0), KeyCode::KeyX, Pad::South),
+    ("A", "A", Action::Button(1 << 0), KeyCode::KeyF, Pad::South),
     ("B", "B", Action::Button(1 << 1), KeyCode::KeyZ, Pad::East),
-    ("X", "X", Action::Button(1 << 10), KeyCode::KeyS, Pad::West),
-    ("Y", "Y", Action::Button(1 << 11), KeyCode::KeyA, Pad::North),
+    ("X", "X", Action::Button(1 << 10), KeyCode::KeyX, Pad::West),
+    ("Y", "Y", Action::Button(1 << 11), KeyCode::KeyY, Pad::North),
     ("L", "L", Action::Button(1 << 9), KeyCode::KeyQ, Pad::LeftTrigger),
-    ("R", "R", Action::Button(1 << 8), KeyCode::KeyW, Pad::RightTrigger),
+    ("R", "R", Action::Button(1 << 8), KeyCode::KeyE, Pad::RightTrigger),
     ("START", "START", Action::Button(1 << 3), KeyCode::Enter, Pad::Start),
     ("SELECT", "SELECT", Action::Button(1 << 2), KeyCode::ShiftLeft, Pad::Select),
     ("UP", "Yukarı", Action::Button(1 << 4), KeyCode::ArrowUp, Pad::DPadUp),
@@ -47,6 +47,16 @@ const LIST : [(&str, &str, Action, KeyCode, Pad); ACTIONS] = [
     ("PEN", "Kalem", Action::Press, KeyCode::KeyC, Pad::RightTrigger2),
     ("FINGER", "İkinci parmak", Action::Pin, KeyCode::KeyV, Pad::LeftThumb),
 ];
+
+/// These keys walk like the arrows, as long as the player does not choose them for
+/// something else. The numbers are places in `LIST`.
+const ALSO : [(KeyCode, usize); 4] = [(KeyCode::KeyW, 8), (KeyCode::KeyS, 9), (KeyCode::KeyA, 10), (KeyCode::KeyD, 11)];
+
+/// The first keys up to version 0.1.2, where they were different. A file from
+/// then has them all, also if the player never chose one.
+const OLD_KEYS : [(usize, KeyCode); 4] = [(0, KeyCode::KeyX), (2, KeyCode::KeyS), (3, KeyCode::KeyA), (5, KeyCode::KeyW)];
+/// This line in a file says that it is newer.
+const LAYOUT : &str = "LAYOUT = 2\n";
 
 /// The lines of the file for the other settings.
 const SOFT : &str = "SMOOTH";
@@ -246,7 +256,9 @@ impl Settings {
 
     /// What a key does.
     pub fn action(&self, code : KeyCode) -> Option<Action> {
-        self.keys.iter().position(|key| key.code == code).map(|n| LIST[n].2)
+        let chosen = self.keys.iter().position(|key| key.code == code);
+        let also = || ALSO.iter().find(|(key, _)| *key == code).map(|(_, n)| *n);
+        chosen.or_else(also).map(|n| LIST[n].2)
     }
 
     /// Reads the file. What is missing or wrong in it stays as it is at first.
@@ -262,6 +274,10 @@ impl Settings {
     /// And `PAD A = South` for the gamepad.
     fn read(text : &str) -> Settings {
         let mut settings = Settings::default();
+        if !text.contains(LAYOUT.trim_end()) {
+            OLD_KEYS.into_iter().for_each(|(n, code)| settings.keys[n] = Key { code, letter : None });
+        }
+        let old = settings.keys;
         for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let (name, mut words) = (name.trim(), value.split_whitespace());
             let word = words.next().unwrap_or_default();
@@ -286,6 +302,10 @@ impl Settings {
                 settings.set_key(action, key);
             }
         }
+        if (0..ACTIONS).all(|n| settings.keys[n].code == old[n].code) {
+            // Nobody has chosen a key, so the new ones are fine
+            settings.keys = Settings::default().keys;
+        }
         settings
     }
 
@@ -298,7 +318,7 @@ impl Settings {
         let [soft, full] = [self.soft, self.full].map(|on| if on { "yes" } else { "no" });
         let language = if self.english { "en" } else { "tr" };
         let rest = format!("{SOFT} = {soft}\n{FULL} = {full}\n{VOLUME} = {}\n{LANGUAGE} = {language}\n", self.volume);
-        keys.chain(pads).chain([rest]).collect()
+        [LAYOUT.to_string()].into_iter().chain(keys).chain(pads).chain([rest]).collect()
     }
 }
 
@@ -319,9 +339,37 @@ mod tests {
             assert!(Key::new(code, None).is_some());
             assert_eq!(codes(&settings).iter().position(|other| *other == code), Some(n));
         }
-        assert!(matches!(settings.action(KeyCode::KeyX), Some(Action::Button(1))));
+        assert!(matches!(settings.action(KeyCode::KeyF), Some(Action::Button(1))));
         assert!(matches!(settings.action(KeyCode::Space), Some(Action::Lid)));
         assert!(settings.action(KeyCode::KeyG).is_none());
+    }
+
+    /// W, A, S and D do the same as the arrows, but only while they are free.
+    #[test]
+    fn also_walk() {
+        let mut settings = Settings::default();
+        let button = |settings : &Settings, code| match settings.action(code) {
+            Some(Action::Button(button)) => button,
+            _ => 0,
+        };
+        let pairs = [(KeyCode::KeyW, KeyCode::ArrowUp), (KeyCode::KeyA, KeyCode::ArrowLeft), (KeyCode::KeyS, KeyCode::ArrowDown), (KeyCode::KeyD, KeyCode::ArrowRight)];
+        assert!(pairs.iter().all(|&(key, arrow)| button(&settings, key) == button(&settings, arrow) && button(&settings, key) != 0));
+        settings.set_key(0, Key::new(KeyCode::KeyW, None).unwrap());
+        assert_eq!(button(&settings, KeyCode::KeyW), 1);
+    }
+
+    /// A file of version 0.1.2 gets the new keys if it has the first ones of
+    /// then. If the player has changed one, all stay as they are.
+    #[test]
+    fn old_file() {
+        let old = "A = KeyX X\nB = KeyZ\nX = KeyS\nY = KeyA\nL = KeyQ\nR = KeyW\nVOLUME = 35\n";
+        assert_eq!(Settings::read(old), Settings { volume : 35, ..Settings::default() });
+        let changed = Settings::read(&old.replace("KeyZ", "KeyG"));
+        assert_eq!(codes(&changed)[..6], [KeyCode::KeyX, KeyCode::KeyG, KeyCode::KeyS, KeyCode::KeyA, KeyCode::KeyQ, KeyCode::KeyW]);
+        // Whoever chooses the old keys in the new version keeps them
+        let mut settings = Settings::default();
+        OLD_KEYS.into_iter().for_each(|(n, code)| settings.set_key(n, Key::new(code, None).unwrap()));
+        assert_eq!(Settings::read(&settings.write()), settings);
     }
 
     /// A key that is taken changes places with the old one.

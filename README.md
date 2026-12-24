@@ -25,14 +25,17 @@ the right page.
 | --- | --- | --- |
 | Pen | left button, or C | right stick and RT |
 | Second finger | right button, or V | L3 |
-| D-pad | arrow keys | D-pad or left stick |
-| A, B, X, Y | X, Z, S, A | A, B, X, Y |
-| L, R | Q, W | LB, RB |
+| D-pad | arrow keys, or W, A, S, D | D-pad or left stick |
+| A, B, X, Y | F, Z, X, Y | A, B, X, Y |
+| L, R | Q, E | LB, RB |
 | START, SELECT | Enter, left Shift | Start, Select |
 | Close the lid | Space | LT |
 | Mic sound (blowing) | M | R3 |
 | Menu | F1 | Start and Select together |
 | Full screen | F11 | in the menu |
+
+The game is played with the pen. The D-pad walks, and A or R go on in a text.
+B, X, Y and L are not used if you play right-handed.
 
 Keys, picture, sound and language can be changed in the menu.
 

@@ -14,14 +14,17 @@ CONTROLS (the F1 menu changes them)
                    KEYBOARD AND MOUSE  GAMEPAD (Xbox)
 Pen                left button or C    right stick and RT
 Second finger      right button or V   L3
-D-pad              arrow keys          D-pad or left stick
-A, B, X, Y         X, Z, S, A          A, B, X, Y
-L, R               Q, W                LB, RB
+D-pad              arrows or WASD      D-pad or left stick
+A, B, X, Y         F, Z, X, Y          A, B, X, Y
+L, R               Q, E                LB, RB
 START, SELECT      Enter, left Shift   Start, Select
 Close the lid      Space               LT
 Mic sound          M                   R3
 Menu               F1                  Start and Select together
 Full screen        F11                 in the menu
+
+The game is played with the pen. The D-pad walks, and A or R go on in a text.
+B, X, Y and L are not used if you play right-handed.
 
 PUZZLES THAT NEED MORE THAN THE PEN
 Two switches at once: point at the lower part of the left switch and hold the

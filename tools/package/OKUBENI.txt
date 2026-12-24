@@ -14,14 +14,17 @@ TUŞLAR (F1 menüsünden değişir)
                    KLAVYE VE FARE      GAMEPAD (Xbox)
 Kalem              sol düğme ya da C   sağ çubuk ve RT
 İkinci parmak      sağ düğme ya da V   L3
-Yön tuşları        ok tuşları          D-pad ya da sol çubuk
-A, B, X, Y         X, Z, S, A          A, B, X, Y
-L, R               Q, W                LB, RB
+Yön tuşları        oklar ya da WASD    D-pad ya da sol çubuk
+A, B, X, Y         F, Z, X, Y          A, B, X, Y
+L, R               Q, E                LB, RB
 START, SELECT      Enter, sol Shift    Start, Select
 Kapağı kapatmak    Boşluk              LT
 Mikrofon sesi      M                   R3
 Menü               F1                  Start ve Select birlikte
 Tam ekran          F11                 menüden
+
+Oyun kalemle oynanır. Yön tuşları yürütür, A ya da R yazıyı ilerletir.
+Sağ elle oynarken B, X, Y ve L kullanılmaz.
 
 KALEMİN YETMEDİĞİ BULMACALAR
 İki şalteri birlikte itmek: sol şalterin alt kısmına gel ve sağ fare düğmesini

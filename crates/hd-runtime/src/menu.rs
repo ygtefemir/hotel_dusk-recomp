@@ -184,8 +184,8 @@ impl Page {
             ui.add_space(SPACING[1]);
             ui.weak(match self.device {
                 Device::Keyboard => say!(
-                    "Sol fare düğmesi kalem, sağ fare düğmesi ikinci parmak.",
-                    "The left mouse button is the pen, the right one a second finger."
+                    "Sol fare düğmesi kalem, sağ fare düğmesi ikinci parmak. W, A, S, D de yürütür, başka bir iş vermediysen.",
+                    "The left mouse button is the pen, the right one a second finger. W, A, S and D also walk, unless you use them for something else."
                 ),
                 Device::Gamepad => say!(
                     "Sol çubuk yön tuşlarıyla aynı işi yapar, sağ çubuk kalemi gezdirir. Start ve Select birlikte bu menüyü açar, A tıklar.",

@@ -620,7 +620,7 @@ mod tests {
     #[test]
     fn held_keys() {
         let settings = Settings::default();
-        let held = [KeyCode::KeyX, KeyCode::KeyG, KeyCode::Space, KeyCode::ArrowUp];
+        let held = [KeyCode::KeyF, KeyCode::KeyG, KeyCode::Space, KeyCode::ArrowUp, KeyCode::KeyW];
         let input = |keys : &[KeyCode], pads : &[Pad]| input(&super::held(&settings, keys, pads));
         assert!(input(&held, &[]) == Input { buttons : 1 << 0 | 1 << 4, lid_closed : true, ..Input::default() });
         assert!(input(&[KeyCode::KeyM], &[]) == Input { blowing : true, ..Input::default() });
