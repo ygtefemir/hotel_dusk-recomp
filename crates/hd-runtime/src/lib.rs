@@ -15,6 +15,7 @@ mod legible;
 pub mod letters;
 mod math;
 mod memory;
+pub mod network;
 pub mod origin;
 mod overlays;
 pub mod puzzle;

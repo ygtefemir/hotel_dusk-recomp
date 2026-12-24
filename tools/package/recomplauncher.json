@@ -41,14 +41,24 @@
       "defaults": { "FULLSCREEN": "no" }
     },
     {
+      "id": "sharp",
+      "label": "Sharp Drawings and Text",
+      "help": "Off shows the pixels of the console.",
+      "choices": [
+        { "label": "On", "set": { "SHARP": "yes" } },
+        { "label": "Off", "set": { "SHARP": "no" } }
+      ],
+      "defaults": { "SHARP": "yes" }
+    },
+    {
       "id": "smooth",
-      "label": "Smooth Textures",
+      "label": "Smooth 3D Textures",
       "help": "Off shows the pixels of the console.",
       "choices": [
         { "label": "On", "set": { "SMOOTH": "yes" } },
         { "label": "Off", "set": { "SMOOTH": "no" } }
       ],
-      "defaults": { "SMOOTH": "yes" }
+      "defaults": { "SMOOTH": "no" }
     },
     {
       "id": "volume",

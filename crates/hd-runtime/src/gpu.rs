@@ -64,22 +64,47 @@ pub struct Large {
     /// How many times larger than the screen of the DS the pictures should be.
     /// 0 for no large pictures.
     pub scale : u32,
-    /// Mix the pixels of textures, so that they are no squares.
+    /// Mix the pixels of textures in 3D scenes, so that they are no squares.
     pub soft : bool,
-    /// The graphics card is too slow to look for lines when it mixes.
-    pub plain : bool,
+    /// Draw the lines of 2D pictures and the letters smoothly.
+    pub sharp : bool,
+    /// What a slow graphics card does not have to do.
+    pub spared : Spared,
     /// The large pictures, by their number in `Origins`.
     pub pictures : Option<Texture>,
     pub letters : Letters,
 }
 
+/// Each one also spares what the ones before it do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+pub enum Spared {
+    #[default]
+    Nothing,
+    /// The better network for drawings; the small one has to do.
+    LargeNetwork,
+    /// Both networks: lines are found with edges.wgsl.
+    Networks,
+    /// Looking for lines: pixels are only mixed.
+    Lines,
+}
+
 impl Large {
-    /// `soft` in the shaders.
-    pub fn mixing(&self) -> u32 {
-        match (self.soft, self.plain) {
+    /// `soft` in gpu.wgsl, for textures.
+    fn mixing(&self) -> u32 {
+        match (self.soft, self.spared) {
             (false, _) => 0,
-            (true, true) => 1,
-            (true, false) => 2,
+            (true, Spared::Lines) => 1,
+            (true, _) => 2,
+        }
+    }
+
+    /// `soft` in screen.wgsl, for the 2D pictures.
+    pub fn drawing(&self) -> u32 {
+        match (self.sharp, self.spared) {
+            (false, _) => 0,
+            (true, Spared::Lines) => 1,
+            (true, Spared::Networks) => 2,
+            (true, _) => 3,
         }
     }
 }
@@ -92,9 +117,17 @@ const LONG_WAIT : Duration = Duration::from_millis(5);
 /// been busy.
 const WATCHED : u32 = 10;
 const TOO_MANY : u32 = 6;
-/// What the graphics card is spared, step by step: the largest scale, and
-/// whether lines are smooth.
-const STEPS : [(u32, bool); 5] = [(u32::MAX, true), (4, true), (4, false), (3, false), (2, false)];
+/// What the graphics card has to do, less with every step: the largest scale,
+/// and what it is spared.
+const STEPS : [(u32, Spared); 7] = [
+    (u32::MAX, Spared::Nothing),
+    (u32::MAX, Spared::LargeNetwork),
+    (u32::MAX, Spared::Networks),
+    (4, Spared::Networks),
+    (4, Spared::Lines),
+    (3, Spared::Lines),
+    (2, Spared::Lines),
+];
 /// After so many good pictures in a row the last step is taken back. If that was
 /// wrong, the next time needs twice as many.
 const GOOD : u32 = 600;
@@ -241,7 +274,7 @@ impl Painter {
     /// The letters for the window. None if pixels stay squares there.
     pub fn with_letters<T>(&self, work : impl FnOnce(&mut Letters) -> T) -> Option<T> {
         let mut shared = self.shared.lock().unwrap();
-        shared.soft.then(|| work(&mut shared.letters))
+        shared.sharp.then(|| work(&mut shared.letters))
     }
 
     /// Begins to draw the same as `raster::draw`, if nothing is `missing`. The
@@ -307,7 +340,7 @@ impl Painter {
         let control = io.get(raster::DISP3DCNT) as u32;
         let mixing = {
             let mut shared = self.shared.lock().unwrap();
-            shared.plain = !STEPS[self.pace.step].1;
+            shared.spared = STEPS[self.pace.step].1;
             shared.mixing()
         };
         let settings = [
@@ -415,19 +448,20 @@ fn is_mark(polygon : &Polygon, scene : &Scene) -> bool {
     matches!(polygon.attributes >> 16 & 0x1F, 1..=30) && !hides && scene.polygons.iter().any(is_below)
 }
 
-/// Whether a scene has only upright rectangles, most of them with textures of
-/// the size of the screen. The people are put together from many such tiles,
-/// often in front of one enlarged picture. Seams would show if each tile were
-/// made smooth by itself, so the window does it with the finished picture.
+/// Whether a scene has only upright rectangles, and at least one texture of the
+/// size of the screen if it has any. That is how people are drawn, as one picture
+/// or put together from many tiles, often in front of enlarged pictures. Seams
+/// would show if each tile were made smooth by itself, so the window does it with
+/// the finished picture.
 fn is_flat(scene : &Scene) -> bool {
     let is_upright = |polygon : &Polygon| polygon.corners.len() == 4 && sides(polygon).all(|(a, b)| a.w == b.w && (a.x == b.x || a.y == b.y));
-    let tiles = scene.polygons.iter().filter(|polygon| is_tile(polygon)).count();
-    scene.polygons.iter().all(is_upright) && tiles * 2 >= scene.polygons.len()
+    let mut textured = scene.polygons.iter().filter(|polygon| polygon.texture >> 26 & 7 != 0).peekable();
+    scene.polygons.iter().all(is_upright) && (textured.peek().is_none() || textured.any(is_tile))
 }
 
-/// Whether an upright rectangle has no texture or one of the size of the screen.
+/// Whether the texture of an upright rectangle has the size of the screen.
 fn is_tile(polygon : &Polygon) -> bool {
-    polygon.texture >> 26 & 7 == 0 || sides(polygon).all(|(a, b)| {
+    sides(polygon).all(|(a, b)| {
         let length = a.x.abs_diff(b.x) + a.y.abs_diff(b.y);
         let [s, t] = [3, 4].map(|n| a.values[n].abs_diff(b.values[n]));
         // Both are rounded, by up to a pixel and by up to a 16th
@@ -628,6 +662,10 @@ pub mod tests {
     }
 
     impl Painter {
+        pub fn card(&self) -> (&Device, &Queue) {
+            (&self.device, &self.queue)
+        }
+
         pub fn draw(&mut self, mem : &Memory, scene : &Scene, origins : &mut Origins) -> Vec<Pixel> {
             self.start(&mem.io, &mem.vram, scene, origins);
             self.finish().unwrap()
@@ -851,15 +889,29 @@ pub mod tests {
         assert!(!flat(|polygon| polygon.corners[2].x += 3));
         let enlarge = |polygon : &mut Polygon| polygon.corners.iter_mut().for_each(|corner| corner.values[3] /= 2);
         assert!(flat(enlarge));
-        let mut picture = square(20, 0, 31 << 16);
-        enlarge(&mut picture);
-        assert!(!is_flat(&Scene { polygons : vec![picture], ..Scene::default() }));
+        let changed = |change : &dyn Fn(&mut Polygon)| {
+            let mut polygon = square(20, 0, 31 << 16);
+            change(&mut polygon);
+            polygon
+        };
+        let tile = || changed(&|_| ());
+        let picture = || changed(&enlarge);
+        let cover = || changed(&|polygon| polygon.texture = 0);
+        for (polygons, wanted) in [
+            (vec![], true),
+            (vec![cover()], true),
+            (vec![picture()], false),
+            (vec![picture(), cover()], false),
+            (vec![picture(), picture(), tile(), picture()], true),
+        ] {
+            assert_eq!(is_flat(&Scene { polygons, ..Scene::default() }), wanted);
+        }
         assert!(flat(|polygon| (polygon.texture, polygon.corners[0].values[3]) = (0, 77)));
         assert!(!flat(|polygon| polygon.corners.truncate(3)));
     }
 
     /// One of the large pictures.
-    fn colors(painter : &Painter, pictures : &Texture, number : u32) -> Vec<[u8; 4]> {
+    pub fn colors(painter : &Painter, pictures : &Texture, number : u32) -> Vec<[u8; 4]> {
         let (width, height) = (pictures.width(), pictures.height());
         let target = buffer(&painter.device, (width * height * 4) as usize, BufferUsages::MAP_READ);
         let mut source = pictures.as_image_copy();

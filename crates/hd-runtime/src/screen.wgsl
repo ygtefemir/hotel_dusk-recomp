@@ -6,9 +6,9 @@
 @group(0) @binding(1) var large : texture_2d_array<f32>;
 @group(0) @binding(2) var blend : sampler;
 // 0: every pixel stays a square, 1: the four nearest are mixed, 2: the picture
-// is enlarged with `between_pixels` of edges.wgsl
+// is enlarged with `between_pixels` of edges.wgsl, 3: with a network of network.rs
 @group(0) @binding(3) var<uniform> soft : u32;
-// The picture as `enlarge` left it
+// The picture as `enlarge` or the network left it
 @group(0) @binding(4) var enlarged : texture_2d<f32>;
 // For each pixel: which place of which letter is over it (`letter` and
 // `ink` of `Origin`)
@@ -127,6 +127,26 @@ fn with_letter(color : vec3f, at : vec2f, size : f32) -> vec4f {
     return vec4f(mix(color, unpack_parts(ink.y), clamp(inside / size + 0.5, 0, 1)), 1);
 }
 
+// The color of `enlarged` at a place from 0 to 1. A curve through four pixels in
+// each direction (Catmull-Rom) keeps lines sharper than a mix of two. The two in
+// the middle are read at once, from a place between them.
+fn curve(at : vec2f) -> vec3f {
+    let size = vec2f(textureDimensions(enlarged));
+    let place = at * size - 0.5;
+    let f = fract(place);
+    let second = 1 + f * f * (1.5 * f - 2.5);
+    let third = f * (0.5 + f * (2 - 1.5 * f));
+    let weights = array(f * (f * (1 - 0.5 * f) - 0.5), second + third, f * f * (0.5 * f - 0.5));
+    let middle = floor(place) + 0.5;
+    let places = array(middle - 1, middle + third / (second + third), middle + 2);
+    var color = vec3f(0);
+    for (var n = 0; n < 9; n++) {
+        let source = vec2f(places[n % 3].x, places[n / 3].y) / size;
+        color += textureSampleLevel(enlarged, blend, source, 0).rgb * weights[n % 3].x * weights[n / 3].y;
+    }
+    return clamp(color, vec3f(0), vec3f(1));
+}
+
 // Every plain pixel of the picture stays a sharp square, unless `soft` is on.
 // Only on the border of two of them, in the width of one pixel of the window,
 // their colors are mixed: without that some squares would be wider than others
@@ -143,13 +163,23 @@ fn show(corner : Corner) -> @location(0) vec4f {
     }
     let width = select(window_pixel, vec2f(1), mixed);
     let second = clamp((at - border) / width + 0.5, vec2f(0), vec2f(1));
+    let has_drawing = mixed && soft == 3;
+    var drawing = vec3f(0);
+    if has_drawing {
+        drawing = curve(corner.at);
+    }
     var color = vec3f(0);
     for (var n = 0; n < 4; n++) {
         let side = vec2i(n & 1, n >> 1);
         let weights = select(1 - second, second, side == vec2i(1));
         let weight = weights.x * weights.y;
         if weight > 0 {
-            color += color_of(pixel - 1 + side, at) * weight;
+            let near = pixel - 1 + side;
+            if has_drawing && !is_large(near) {
+                color += drawing * weight;
+            } else {
+                color += color_of(near, at) * weight;
+            }
         }
     }
     return with_letter(color, at, window_pixel.x);

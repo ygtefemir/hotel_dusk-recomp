@@ -401,7 +401,7 @@ impl Book {
 
 /// Does what the settings say, apart from the controls.
 fn apply(settings : &Settings, window : &Window, screen : &Screen, volume : &Volume) {
-    screen.set_soft(settings.soft);
+    screen.set_smooth(settings.soft, settings.sharp);
     volume.store(settings.volume, Relaxed);
     if window.fullscreen().is_some() != settings.full {
         // On the monitor where the window is
