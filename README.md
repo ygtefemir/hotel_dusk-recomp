@@ -4,6 +4,8 @@ An unofficial PC version of the Nintendo DS game *Hotel Dusk: Room 215*. It is
 a static recompilation: the ARM9 code of the game is translated to C and
 compiled for the PC, and a runtime written in Rust does what the console did.
 
+![Kyle Hyde and Dunning talk, one on each page of the book](docs/images/talk.jpg)
+
 **There are no game files here.** You need the ROM of your own copy, and the
 game is translated on your own PC. This project is not connected with Nintendo
 or Cing.
@@ -39,6 +41,8 @@ B, X, Y and L are not used if you play right-handed.
 
 Keys, picture, sound and language can be changed in the menu.
 
+![The F1 menu: keys, picture, gap between the pages, volume and language](docs/images/menu.png)
+
 ### Puzzles that need more than the pen
 
 - **Two switches at once.** On the console you push them with two fingers. With
@@ -64,12 +68,23 @@ Saved games and settings are in the folder `data` next to the program.
   by a small neural network from
   [Anime4K](https://github.com/bloc97/Anime4K). A graphics card that is too slow
   for it gets a simpler method by itself.
-- The F1 menu has a switch for that, and two more that are off at first: smooth
-  text, and smooth textures in the 3D scenes.
+- The F1 menu has a switch for that ("Sharpen people and drawings"), and two more
+  that are off at first: smooth text, and smooth textures in the 3D scenes.
 - The gap between the two pages can be changed in the F1 menu, from 0 to 64. A few
   pictures cover both pages; with 64, the hinge of the console, they line up.
 - The camera stands still where it shook a little on the console.
 - The text, the puzzles and the speed are the same.
+
+The reception desk, with the default settings:
+
+![A closer look at the reception desk: Hyde on the left page, the desk in 3D on the right one](docs/images/counter.jpg)
+
+The same picture without and with the sharper drawings, enlarged from a window of
+1920x1080:
+
+| Off | On |
+| --- | --- |
+| ![Hyde's face with visible pixels](docs/images/drawings-off.png) | ![Hyde's face with smooth lines](docs/images/drawings-on.png) |
 
 ## Building it
 

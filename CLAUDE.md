@@ -25,6 +25,7 @@ Existing DS recomp and decomp projects (ndsrecomp, ds-decomp, N64Recomp etc.) ar
 
 ## ROM and copyright rules (strict)
 - The ROM, files extracted from it (arm9.bin, overlays, graphics, sound, text) and recompiled code **never go into the repo.** Users provide their own ROM, and the code is generated on their machine.
+- The only exception are a few screenshots for the README, in `docs/images/`: small, and made by running the program.
 - Tests that need game data do not put fixtures into the repo. They read the data from the local ROM, and are skipped if there is no ROM.
 - When changing what is listed in `.gitignore` or adding a new output directory, check that this rule still holds.
 
