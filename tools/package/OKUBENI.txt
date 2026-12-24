@@ -23,6 +23,14 @@ Mikrofon sesi      M                   R3
 Menü               F1                  Start ve Select birlikte
 Tam ekran          F11                 menüden
 
+KALEMİN YETMEDİĞİ BULMACALAR
+İki şalteri birlikte itmek: sol şalterin alt kısmına gel ve sağ fare düğmesini
+basılı tut. Bırakmadan sağ şaltere geç, sol düğmeyi de basılı tut. Sonra
+fareyi yukarı it. Touchpad'de önce V'yi, sonra C'yi basılı tut. Gamepad'de önce
+L3'ü, sonra RT'yi basılı tut ve sağ çubuğu it.
+Konsolu kapatmak: Boşluk'u kısa süre basılı tut.
+Üflemek: M'yi basılı tut. Oyun bilgisayarın mikrofonunu dinlemez.
+
 DOSYALAR
 Kayıtlar ve ayarlar data klasöründe durur. Paketi güncellerken bu klasörü
 sakla. Program bir hatayla kapanırsa nedeni data\error.log dosyasındadır.

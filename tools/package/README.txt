@@ -23,6 +23,14 @@ Mic sound          M                   R3
 Menu               F1                  Start and Select together
 Full screen        F11                 in the menu
 
+PUZZLES THAT NEED MORE THAN THE PEN
+Two switches at once: point at the lower part of the left switch and hold the
+right mouse button. Keep holding it, point at the right switch and hold the
+left button too. Then move the mouse up. On a touchpad, hold V and then C
+instead. With a gamepad, hold L3 and then RT, and move the right stick.
+Closing the console: hold Space for a moment.
+Blowing: hold M. The game does not listen to the microphone of the PC.
+
 FILES
 Saved games and settings are in the folder data. Keep it when you update. If
 the program stops with an error, data\error.log says why. data\cache holds the

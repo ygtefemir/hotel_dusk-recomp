@@ -34,10 +34,21 @@ the right page.
 | Menu | F1 | Start and Select together |
 | Full screen | F11 | in the menu |
 
-Keys, picture, sound and language can be changed in the menu. Two puzzles need
-more than the pen: some want the console closed for a moment, and one wants two
-switches pushed up together. For that, hold the second finger on the first
-switch, press the pen on the other one and move it up.
+Keys, picture, sound and language can be changed in the menu.
+
+### Puzzles that need more than the pen
+
+- **Two switches at once.** On the console you push them with two fingers. With
+  the mouse:
+  1. Point at the lower part of the left switch and hold the **right** button.
+  2. Keep holding it, point at the right switch and hold the **left** button too.
+  3. Keep holding both and move the mouse up.
+
+  On a touchpad, hold V instead of the right button and C instead of the left.
+  With a gamepad, hold L3 and then RT, and move with the right stick.
+- **Closing the console.** Some puzzles want it closed for a moment: hold Space.
+- **Blowing.** Some want you to blow into the microphone: hold M. The game does
+  not listen to the microphone of the PC.
 
 Saved games and settings are in the folder `data` next to the program.
 

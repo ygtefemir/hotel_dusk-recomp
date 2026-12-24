@@ -185,6 +185,11 @@ impl Page {
                     "The left stick does the same as the D-pad, the right one moves the pen. Start and Select together open this menu, A clicks."
                 ),
             });
+            // Nobody finds this out alone
+            ui.weak(say!(
+                "İki şeyi birlikte itmek için: birinin üstünde ikinci parmağı basılı tut, öbürüne kalemle bas ve kalemi it.",
+                "To push two things together: hold the second finger on one, press the pen on the other and move the pen."
+            ));
             ui.separator();
             ui.checkbox(&mut settings.soft, say!("Dokuları yumuşat", "Smooth textures"));
             ui.checkbox(&mut settings.full, say!("Tam ekran (F11)", "Full screen (F11)"));
