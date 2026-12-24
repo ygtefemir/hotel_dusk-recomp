@@ -1,6 +1,8 @@
-//! What the player can change in the menu: a key for each action, and whether
-//! the pictures are made smooth. Kept in a text file next to the ROM.
+//! What the player can change in the menu: a key and a button of the gamepad
+//! for each action, the picture and the sound. Kept in a text file next to the
+//! ROM.
 
+use gilrs::Button as Pad;
 use std::path::Path;
 use winit::keyboard::KeyCode;
 
@@ -17,33 +19,38 @@ pub enum Action {
 
 pub const ACTIONS : usize = 14;
 
-/// The actions with their names in the file and in the menu, and the key they
-/// have at first. Bits: GBATEK, "GBA Keypad Input"; X and Y come after those.
+/// The actions with their names in the file and in the menu, and the key and
+/// the button of a gamepad they have at first. On an Xbox gamepad A, B, X and Y
+/// are printed on the same buttons. Bits: GBATEK, "GBA Keypad Input"; X and Y come after those.
 /// A button for a direction is the one that points there while the console is
 /// held like a book, so the key "up" presses "right".
-const LIST : [(&str, &str, Action, KeyCode); ACTIONS] = [
-    ("A", "A", Action::Button(1 << 0), KeyCode::KeyX),
-    ("B", "B", Action::Button(1 << 1), KeyCode::KeyZ),
-    ("X", "X", Action::Button(1 << 10), KeyCode::KeyS),
-    ("Y", "Y", Action::Button(1 << 11), KeyCode::KeyA),
-    ("L", "L", Action::Button(1 << 9), KeyCode::KeyQ),
-    ("R", "R", Action::Button(1 << 8), KeyCode::KeyW),
-    ("START", "START", Action::Button(1 << 3), KeyCode::Enter),
-    ("SELECT", "SELECT", Action::Button(1 << 2), KeyCode::ShiftLeft),
-    ("UP", "Yukarı", Action::Button(1 << 4), KeyCode::ArrowUp),
-    ("DOWN", "Aşağı", Action::Button(1 << 5), KeyCode::ArrowDown),
-    ("LEFT", "Sol", Action::Button(1 << 6), KeyCode::ArrowLeft),
-    ("RIGHT", "Sağ", Action::Button(1 << 7), KeyCode::ArrowRight),
-    ("LID", "Kapağı kapat", Action::Lid, KeyCode::Space),
-    ("BLOW", "Mikrofona üfle", Action::Blow, KeyCode::KeyM),
+const LIST : [(&str, &str, Action, KeyCode, Pad); ACTIONS] = [
+    ("A", "A", Action::Button(1 << 0), KeyCode::KeyX, Pad::South),
+    ("B", "B", Action::Button(1 << 1), KeyCode::KeyZ, Pad::East),
+    ("X", "X", Action::Button(1 << 10), KeyCode::KeyS, Pad::West),
+    ("Y", "Y", Action::Button(1 << 11), KeyCode::KeyA, Pad::North),
+    ("L", "L", Action::Button(1 << 9), KeyCode::KeyQ, Pad::LeftTrigger),
+    ("R", "R", Action::Button(1 << 8), KeyCode::KeyW, Pad::RightTrigger),
+    ("START", "START", Action::Button(1 << 3), KeyCode::Enter, Pad::Start),
+    ("SELECT", "SELECT", Action::Button(1 << 2), KeyCode::ShiftLeft, Pad::Select),
+    ("UP", "Yukarı", Action::Button(1 << 4), KeyCode::ArrowUp, Pad::DPadUp),
+    ("DOWN", "Aşağı", Action::Button(1 << 5), KeyCode::ArrowDown, Pad::DPadDown),
+    ("LEFT", "Sol", Action::Button(1 << 6), KeyCode::ArrowLeft, Pad::DPadLeft),
+    ("RIGHT", "Sağ", Action::Button(1 << 7), KeyCode::ArrowRight, Pad::DPadRight),
+    ("LID", "Kapağı kapat", Action::Lid, KeyCode::Space, Pad::LeftTrigger2),
+    ("BLOW", "Mikrofona üfle", Action::Blow, KeyCode::KeyM, Pad::RightTrigger2),
 ];
 
-/// The line of the file for `Settings::soft`.
+/// The lines of the file for `Settings::soft`, `full` and `volume`.
 const SOFT : &str = "SMOOTH";
+const FULL : &str = "FULLSCREEN";
+const VOLUME : &str = "VOLUME";
+/// Begins the lines for the gamepad.
+const PAD : &str = "PAD ";
 
 /// The keys that can be chosen. Those with one character are labeled with what
 /// they type on the keyboard of the player, the character here is only the one
-/// on an English keyboard. F1 and Escape belong to the menu.
+/// on an English keyboard. F1, F11 and Escape have a meaning of their own.
 #[rustfmt::skip]
 const KEYS : &[(KeyCode, &str)] = {
     use KeyCode::*;
@@ -66,9 +73,30 @@ const KEYS : &[(KeyCode, &str)] = {
         (NumpadAdd, "Num +"), (NumpadSubtract, "Num -"), (NumpadMultiply, "Num *"), (NumpadDivide, "Num /"),
         (NumpadDecimal, "Num ,"), (NumpadEnter, "Num Enter"),
         (F2, "F2"), (F3, "F3"), (F4, "F4"), (F5, "F5"), (F6, "F6"), (F7, "F7"), (F8, "F8"), (F9, "F9"),
-        (F11, "F11"), (F12, "F12"),
+        (F12, "F12"),
     ]
 };
+
+/// The buttons of a gamepad that can be chosen, with their names on the most
+/// common ones.
+pub const PADS : [(Pad, &str); 16] = [
+    (Pad::South, "A / Çarpı"),
+    (Pad::East, "B / Daire"),
+    (Pad::West, "X / Kare"),
+    (Pad::North, "Y / Üçgen"),
+    (Pad::LeftTrigger, "LB / L1"),
+    (Pad::RightTrigger, "RB / R1"),
+    (Pad::LeftTrigger2, "LT / L2"),
+    (Pad::RightTrigger2, "RT / R2"),
+    (Pad::Select, "Select"),
+    (Pad::Start, "Start"),
+    (Pad::LeftThumb, "L3"),
+    (Pad::RightThumb, "R3"),
+    (Pad::DPadUp, "Yukarı yön"),
+    (Pad::DPadDown, "Aşağı yön"),
+    (Pad::DPadLeft, "Sol yön"),
+    (Pad::DPadRight, "Sağ yön"),
+];
 
 /// A key by its place on the keyboard, and what is printed on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,27 +137,62 @@ pub fn name(action : usize) -> &'static str {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     keys : [Key; ACTIONS],
+    pads : [Pad; ACTIONS],
     /// Whether pixels are mixed or stay squares.
     pub soft : bool,
+    /// Whether the window covers the whole monitor.
+    pub full : bool,
+    /// In percent.
+    pub volume : u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { keys : LIST.map(|(.., code)| Key { code, letter : None }), soft : true }
+        Settings {
+            keys : LIST.map(|(.., code, _)| Key { code, letter : None }),
+            pads : LIST.map(|(.., pad)| pad),
+            soft : true,
+            full : false,
+            volume : 100,
+        }
     }
 }
 
+/// Gives an action something else. An action that had it gets the old one in
+/// return, so that nothing does two things and nothing is missing.
+fn give<T : Copy>(all : &mut [T; ACTIONS], action : usize, new : T, same : impl Fn(T, T) -> bool) {
+    let old = std::mem::replace(&mut all[action], new);
+    let other = (0..ACTIONS).find(|&n| n != action && same(all[n], new));
+    other.into_iter().for_each(|n| all[n] = old);
+}
+
 impl Settings {
+    /// Back to the start, but the window keeps its size.
+    pub fn reset(&mut self) {
+        *self = Settings { full : self.full, ..Settings::default() };
+    }
+
     pub fn key(&self, action : usize) -> Key {
         self.keys[action]
     }
 
-    /// Gives an action another key. An action that had this key gets the old
-    /// one in return, so that no key does two things and none is missing.
     pub fn set_key(&mut self, action : usize, key : Key) {
-        let old = std::mem::replace(&mut self.keys[action], key);
-        let other = (0..ACTIONS).find(|&n| n != action && self.keys[n].code == key.code);
-        other.into_iter().for_each(|n| self.keys[n] = old);
+        give(&mut self.keys, action, key, |a, b| a.code == b.code);
+    }
+
+    /// The name of the button of an action.
+    pub fn pad(&self, action : usize) -> &'static str {
+        PADS.iter().find(|(pad, _)| *pad == self.pads[action]).map_or("?", |(_, label)| label)
+    }
+
+    /// The button has to be one of `PADS`.
+    pub fn set_pad(&mut self, action : usize, pad : Pad) {
+        give(&mut self.pads, action, pad, |a, b| a == b);
+    }
+
+    /// What a button of the gamepad does.
+    pub fn pad_action(&self, pad : Pad) -> Option<Action> {
+        self.pads.iter().position(|other| *other == pad).map(|n| LIST[n].2)
     }
 
     /// What a key does.
@@ -147,16 +210,25 @@ impl Settings {
     }
 
     /// Lines like `A = KeyX X`: action, place of the key, letter on the key.
+    /// And `PAD A = South` for the gamepad.
     fn read(text : &str) -> Settings {
         let mut settings = Settings::default();
         for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let (name, mut words) = (name.trim(), value.split_whitespace());
             let word = words.next().unwrap_or_default();
-            if name == SOFT {
-                settings.soft = word != "no";
+            let number = |name : &str| LIST.iter().position(|(known, ..)| *known == name);
+            match name {
+                SOFT => settings.soft = word != "no",
+                FULL => settings.full = word == "yes",
+                VOLUME => settings.volume = word.parse().map_or(settings.volume, |volume : u8| volume.min(100)),
+                _ => {}
+            }
+            if let Some(name) = name.strip_prefix(PAD) {
+                let pad = PADS.iter().find(|(pad, _)| format!("{pad:?}") == word);
+                number(name).zip(pad).into_iter().for_each(|(action, (pad, _))| settings.set_pad(action, *pad));
                 continue;
             }
-            let action = LIST.iter().position(|(known, ..)| *known == name);
+            let action = number(name);
             let code = KEYS.iter().find(|(code, _)| format!("{code:?}") == word).map(|(code, _)| *code);
             let letter = words.next().and_then(|word| word.chars().next());
             if let (Some(action), Some(key)) = (action, code.and_then(|code| Key::new(code, letter))) {
@@ -171,7 +243,9 @@ impl Settings {
             let letter = key.letter.map(|letter| format!(" {letter}")).unwrap_or_default();
             format!("{name} = {:?}{letter}\n", key.code)
         });
-        keys.chain([format!("{SOFT} = {}\n", if self.soft { "yes" } else { "no" })]).collect()
+        let pads = LIST.iter().zip(&self.pads).map(|((name, ..), pad)| format!("{PAD}{name} = {pad:?}\n"));
+        let [soft, full] = [self.soft, self.full].map(|on| if on { "yes" } else { "no" });
+        keys.chain(pads).chain([format!("{SOFT} = {soft}\n{FULL} = {full}\n{VOLUME} = {}\n", self.volume)]).collect()
     }
 }
 
@@ -212,7 +286,9 @@ mod tests {
     /// What is written is read back, also after keys have changed places.
     #[test]
     fn file() {
-        let mut settings = Settings { soft : false, ..Settings::default() };
+        let mut settings = Settings { soft : false, full : true, volume : 35, ..Settings::default() };
+        settings.set_pad(0, Pad::RightThumb);
+        settings.set_pad(3, Pad::East);
         settings.set_key(3, Key::new(KeyCode::Quote, Some('i')).unwrap());
         settings.set_key(0, Key::new(KeyCode::ArrowUp, None).unwrap());
         settings.set_key(12, Key::new(KeyCode::KeyX, Some('x')).unwrap());
@@ -222,7 +298,25 @@ mod tests {
         // Unknown names, a key of the menu, and one key for two actions
         let odd = Settings::read("C = KeyG\nA = F1\nB\nX = KeyG\r\nY = KeyG\n = \n");
         assert_eq!(codes(&odd)[..4], [KeyCode::KeyX, KeyCode::KeyZ, KeyCode::KeyA, KeyCode::KeyG]);
-        assert!(odd.soft);
+        assert!(odd.soft && !odd.full && odd.volume == 100);
+        let odd = Settings::read("VOLUME = 101\nPAD A = Mode\nPAD C = South\nPAD B = South\n");
+        assert_eq!((odd.volume, odd.pads[..2].to_vec()), (100, vec![Pad::East, Pad::South]));
+        assert_eq!(Settings::read("VOLUME = -1\n").volume, 100);
+    }
+
+    /// Every action has a button of its own at first, and that can also be
+    /// chosen. A button that is taken changes places.
+    #[test]
+    fn gamepad() {
+        let mut settings = Settings::default();
+        for (n, pad) in settings.pads.into_iter().enumerate() {
+            assert!(settings.pad(n) != "?");
+            assert_eq!(settings.pads.iter().position(|other| *other == pad), Some(n));
+        }
+        assert!(matches!(settings.pad_action(Pad::South), Some(Action::Button(1))));
+        assert!(settings.pad_action(Pad::LeftThumb).is_none());
+        settings.set_pad(0, Pad::East);
+        assert_eq!([0, 1].map(|n| settings.pad(n)), ["B / Daire", "A / Çarpı"]);
     }
 
     /// Keys are labeled with what the keyboard of the player types.

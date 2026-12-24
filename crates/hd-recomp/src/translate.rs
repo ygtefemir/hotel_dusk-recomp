@@ -13,8 +13,8 @@ use std::path::Path;
 const REPLACED: [(u32, &str); 2] = [(0x020C_42E0, "save_context"), (0x020C_432C, "load_context")];
 
 /// Functions of the game that the runtime wants to know about: it is called
-/// first, then the function runs as usual.
-const WATCHED: [(u32, &str); 1] = [(0x020C_9900, "overlay_started")];
+/// first and may change the arguments, then the function runs as usual.
+const WATCHED: [(u32, &str); 2] = [(0x020C_9900, "overlay_started"), (0x0203_0A1C, "camera_placed")];
 
 /// Writes these files to `dir`:
 /// - `arm9_XXXX.c`: functions at 0xXXXX0000-0xXXXXFFFF that are always loaded

@@ -8,6 +8,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, Stream, StreamConfig};
 use hd_runtime::{SAMPLE_RATE, SoundOutput};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// Samples in the queue when it begins to play, about 60 ms: some pictures
@@ -16,6 +17,16 @@ const START : usize = SAMPLE_RATE as usize * 60 / 1000;
 
 /// The queue may grow to this many samples, about 150 ms.
 const FULL : usize = SAMPLE_RATE as usize * 150 / 1000;
+
+/// How loud it is, in percent. The window changes it while the sound plays.
+pub type Volume = Arc<AtomicU8>;
+
+/// The square, since the ear hears half of the levels as more than half as
+/// loud.
+fn quieter(levels : &mut [i16], volume : u8) {
+    let factor = (volume as i32).pow(2);
+    levels.iter_mut().for_each(|level| *level = (*level as i32 * factor / 10_000) as i16);
+}
 
 #[derive(Default)]
 struct Queue {
@@ -47,7 +58,7 @@ impl Queue {
 
 /// Opens the speakers that the system uses. The sound stops when the `Stream`
 /// is dropped.
-pub fn open() -> Result<(SoundOutput, Stream), cpal::Error> {
+pub fn open(volume : Volume) -> Result<(SoundOutput, Stream), cpal::Error> {
     let device = cpal::default_host().default_output_device().ok_or(ErrorKind::DeviceNotAvailable)?;
     // Windows converts this to the rate of the device
     let config = StreamConfig { channels : 2, sample_rate : SAMPLE_RATE, buffer_size : BufferSize::Default };
@@ -55,7 +66,10 @@ pub fn open() -> Result<(SoundOutput, Stream), cpal::Error> {
     let filled = queue.clone();
     let stream = device.build_output_stream(
         config,
-        move |levels : &mut [i16], _ : &_| queue.lock().unwrap().take(levels),
+        move |levels : &mut [i16], _ : &_| {
+            queue.lock().unwrap().take(levels);
+            quieter(levels, volume.load(Relaxed));
+        },
         |error| match error.kind() {
             // The sound goes on after these
             ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
@@ -96,6 +110,17 @@ mod tests {
         assert_eq!(rest[START - 100..], [[0, 0]; 100]);
         queue.push(&samples(1..START));
         assert_eq!(take(&mut queue, 10), [[0, 0]; 10]);
+    }
+
+    /// All the way up changes nothing, all the way down is silent.
+    #[test]
+    fn volume() {
+        let at = |volume| {
+            let mut levels = [i16::MIN, -100, 0, i16::MAX];
+            quieter(&mut levels, volume);
+            levels
+        };
+        assert_eq!([at(100), at(50), at(0)], [[i16::MIN, -100, 0, i16::MAX], [-8192, -25, 0, 8191], [0; 4]]);
     }
 
     /// Nobody takes the sound: the queue stays short and keeps the newest.

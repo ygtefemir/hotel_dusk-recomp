@@ -1,16 +1,20 @@
 //! The window: both screens next to each other, the mouse as the pen (the right
-//! button is a second finger) and the keyboard as the buttons. F1 opens a menu
-//! over it.
+//! button is a second finger) and the keyboard or a gamepad as the buttons.
+//! F1 opens a menu over it.
 //!
 //! The console is held like a book, turned by 90 degrees: the upper screen is
 //! the left page and the touch screen the right one.
 
 use crate::controls::{Action, Settings};
 use crate::menu::Menu;
+use crate::pad;
 use crate::screen::{Place, Screen};
+use crate::speaker::Volume;
+use gilrs::Button as Pad;
 use hd_runtime::gpu::Painter;
 use hd_runtime::video::{HEIGHT, Input, Output, Pen, Screens, Shown, WIDTH};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,7 +23,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 /// Size of a page, which is a screen on its side.
 const PAGE_WIDTH : usize = HEIGHT;
@@ -82,6 +86,8 @@ fn middle(fingers : impl Iterator<Item = (u8, u8)>) -> Pen {
 
 /// Opens and closes the menu.
 const MENU : KeyCode = KeyCode::F1;
+/// Switches between a window and the whole monitor.
+const FULL : KeyCode = KeyCode::F11;
 
 /// Shared by the window and the game, which run in threads of their own.
 struct Shared {
@@ -95,9 +101,12 @@ struct Shared {
 /// With what wakes the game when it may go on.
 type Link = Arc<(Mutex<Shared>, Condvar)>;
 
-/// What the game tells the window.
+/// What the other threads tell the window.
 enum Event {
+    /// The game has a new picture.
     Picture,
+    /// The buttons of the gamepad that are held now.
+    Pad(Vec<Pad>),
     Ended,
 }
 
@@ -112,14 +121,16 @@ impl Drop for End {
 
 /// Opens the window and runs `game` with the output for its pictures and the
 /// painter for its 3D scenes. Ends the program when the window is closed. The
-/// settings of the player are in the file `path`.
-pub fn run(path : PathBuf, game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+/// settings of the player are in the file `path`; the speakers follow `volume`.
+pub fn run(path : PathBuf, volume : Volume, game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static) -> Result<(), String> {
     let events = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
     let shared = Link::new((Mutex::new(Shared { screens : None, input : Input::default(), paused : false }), Condvar::new()));
     let (proxy, end) = (events.create_proxy(), End(events.create_proxy()));
     let output = output(shared.clone(), move || {
         let _ = proxy.send_event(Event::Picture);
     });
+    let pads = events.create_proxy();
+    pad::watch(move |held| pads.send_event(Event::Pad(held)).is_ok());
     let start = move |painter| {
         std::thread::spawn(move || {
             let _end = end;
@@ -131,12 +142,15 @@ pub fn run(path : PathBuf, game : impl FnOnce(Output, Painter) -> Result<(), Str
         shared,
         settings : Settings::open(&path),
         path,
+        volume,
         start : Some(Box::new(start)),
         game : None,
         open : None,
         mouse : None,
         fingers : Vec::new(),
         keys : Vec::new(),
+        pads : Vec::new(),
+        stale : Vec::new(),
         result : Ok(()),
         ended : false,
     };
@@ -156,6 +170,7 @@ struct Book {
     settings : Settings,
     /// The file of the settings.
     path : PathBuf,
+    volume : Volume,
     /// Starts the game, as soon as the window is open.
     start : Option<Box<dyn FnOnce(Painter) -> Game>>,
     game : Option<Game>,
@@ -166,6 +181,11 @@ struct Book {
     fingers : Vec<(Finger, PhysicalPosition<f64>)>,
     /// The keys that are held.
     keys : Vec<KeyCode>,
+    /// The same for the gamepad.
+    pads : Vec<Pad>,
+    /// Buttons that were pressed for the menu and do nothing in the game until
+    /// they go up.
+    stale : Vec<Pad>,
     result : Result<(), String>,
     ended : bool,
 }
@@ -175,7 +195,7 @@ impl ApplicationHandler<Event> for Book {
     fn resumed(&mut self, events : &ActiveEventLoop) {
         match open(events) {
             Ok((window, screen, painter)) => {
-                screen.set_soft(self.settings.soft);
+                apply(&self.settings, &window, &screen, &self.volume);
                 let menu = Menu::new(&window);
                 self.open = Some((window, screen, menu));
                 self.game = self.start.take().map(|start| start(painter));
@@ -190,6 +210,17 @@ impl ApplicationHandler<Event> for Book {
     fn user_event(&mut self, events : &ActiveEventLoop, event : Event) {
         match event {
             Event::Picture => self.open.iter().for_each(|(window, ..)| window.request_redraw()),
+            Event::Pad(held) => {
+                let Some((window, _, menu)) = &mut self.open else { return };
+                let old = self.settings.clone();
+                // Another program may be in front
+                let held = if window.has_focus() { held } else { Vec::new() };
+                held.iter().filter(|pad| !self.pads.contains(pad)).for_each(|pad| menu.pad(*pad, &mut self.settings));
+                self.stale.retain(|pad| held.contains(pad));
+                self.pads = held;
+                let is_open = menu.is_open;
+                self.settle(is_open, old);
+            }
             Event::Ended => {
                 self.ended = true;
                 events.exit();
@@ -243,22 +274,36 @@ impl ApplicationHandler<Event> for Book {
                 if code == MENU && key.state.is_pressed() && !key.repeat {
                     menu.set_open(!menu.is_open);
                 }
+                if code == FULL && key.state.is_pressed() && !key.repeat {
+                    self.settings.full ^= true;
+                }
             }
             // Other windows get to know when the keys go up
             WindowEvent::Focused(false) => {
                 self.fingers.clear();
                 self.keys.clear();
+                self.pads.clear();
             }
             _ => {}
         }
+        self.settle(was_open, old);
+    }
+}
+
+impl Book {
+    /// After every event: follows the settings if they are not the `old` ones
+    /// any more, and tells the game what the player does.
+    fn settle(&mut self, was_open : bool, old : Settings) {
+        let Some((window, screen, menu)) = &mut self.open else { return };
         if self.settings != old {
-            screen.set_soft(self.settings.soft);
+            apply(&self.settings, window, screen, &self.volume);
             menu.set_error(self.settings.save(&self.path).err());
         }
         // Nothing that was pressed for the menu may reach the game
         if menu.is_open || was_open {
             self.fingers.clear();
             self.keys.clear();
+            self.stale.clone_from(&self.pads);
         }
         if menu.is_open != was_open || self.settings != old {
             window.request_redraw();
@@ -269,16 +314,28 @@ impl ApplicationHandler<Event> for Book {
             pen(x, y)
         }));
         let mut shared = self.shared.0.lock().unwrap();
-        shared.input = Input { pen, ..input(&self.settings, &self.keys) };
+        let pads : Vec<Pad> = self.pads.iter().copied().filter(|pad| !self.stale.contains(pad)).collect();
+        shared.input = Input { pen, ..input(&self.settings, &self.keys, &pads) };
         shared.paused = menu.is_open;
         self.shared.1.notify_one();
     }
 }
 
-/// What the held keys do.
-fn input(settings : &Settings, keys : &[KeyCode]) -> Input {
+/// Does what the settings say, apart from the controls.
+fn apply(settings : &Settings, window : &Window, screen : &Screen, volume : &Volume) {
+    screen.set_soft(settings.soft);
+    volume.store(settings.volume, Relaxed);
+    if window.fullscreen().is_some() != settings.full {
+        // On the monitor where the window is
+        window.set_fullscreen(settings.full.then_some(Fullscreen::Borderless(None)));
+    }
+}
+
+/// What the held keys and buttons do.
+fn input(settings : &Settings, keys : &[KeyCode], pads : &[Pad]) -> Input {
     let mut input = Input::default();
-    for action in keys.iter().filter_map(|key| settings.action(*key)) {
+    let keys = keys.iter().filter_map(|key| settings.action(*key));
+    for action in keys.chain(pads.iter().filter_map(|pad| settings.pad_action(*pad))) {
         match action {
             Action::Button(button) => input.buttons |= button,
             Action::Lid => input.lid_closed = true,
@@ -441,13 +498,16 @@ mod tests {
         assert_eq!(game.join().unwrap().buttons, 5);
     }
 
-    /// Several keys work together; one without an action does nothing.
+    /// Several keys work together, also with the gamepad; one without an action
+    /// does nothing.
     #[test]
     fn held_keys() {
         let settings = Settings::default();
         let held = [KeyCode::KeyX, KeyCode::KeyG, KeyCode::Space, KeyCode::ArrowUp];
-        assert!(input(&settings, &held) == Input { buttons : 1 << 0 | 1 << 4, lid_closed : true, ..Input::default() });
-        assert!(input(&settings, &[KeyCode::KeyM]) == Input { blowing : true, ..Input::default() });
+        assert!(input(&settings, &held, &[]) == Input { buttons : 1 << 0 | 1 << 4, lid_closed : true, ..Input::default() });
+        assert!(input(&settings, &[KeyCode::KeyM], &[]) == Input { blowing : true, ..Input::default() });
+        let both = input(&settings, &[KeyCode::ArrowUp], &[Pad::South, Pad::DPadUp, Pad::LeftThumb]);
+        assert!(both == Input { buttons : 1 << 0 | 1 << 4, ..Input::default() });
     }
 
     /// The game waits for the speed of the console, and gets the input.

@@ -1,10 +1,11 @@
-//! The menu over the game, opened with F1: which key does what, and how the
-//! pictures look. Source of the calls: docs.rs/egui and docs.rs/egui-winit.
+//! The menu over the game, opened with F1: which key does what, how the
+//! pictures look and how loud it is. Source of the calls: docs.rs/egui and docs.rs/egui-winit.
 
 use crate::controls::{self, ACTIONS, Key, Settings};
 use crate::screen::Drawing;
-use egui::{Color32, Frame, Grid, Id, Modal, RichText, ScrollArea, Ui, ViewportId};
+use egui::{Color32, Frame, Grid, Id, Modal, RichText, ScrollArea, Slider, Ui, ViewportId};
 use egui_winit::State;
+use gilrs::Button as Pad;
 use winit::event::WindowEvent;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -26,10 +27,19 @@ pub struct Menu {
     state : State,
 }
 
+/// What the list of the actions is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Device {
+    #[default]
+    Keyboard,
+    Gamepad,
+}
+
 /// What the menu shows besides the settings.
 #[derive(Default)]
 struct Page {
-    /// The action that gets the next key.
+    device : Device,
+    /// The action that gets the next key or button.
     waiting : Option<usize>,
     /// Why the settings could not be saved.
     error : Option<String>,
@@ -43,7 +53,12 @@ impl Menu {
 
     pub fn set_open(&mut self, open : bool) {
         self.is_open = open;
-        self.page = Page::default();
+        self.page = Page { device : self.page.device, ..Page::default() };
+    }
+
+    /// A button of the gamepad was pressed.
+    pub fn pad(&mut self, pad : Pad, settings : &mut Settings) {
+        self.page.pad(pad, settings);
     }
 
     pub fn set_error(&mut self, error : Option<String>) {
@@ -96,17 +111,30 @@ impl Page {
         let Some(action) = self.waiting else { return code != KeyCode::Escape };
         if code == KeyCode::Escape {
             self.waiting = None;
-        } else if let Some(key) = Key::new(code, typed) {
+        } else if self.device == Device::Keyboard && let Some(key) = Key::new(code, typed) {
             settings.set_key(action, key);
             self.waiting = None;
         }
         true
     }
 
+    fn pad(&mut self, pad : Pad, settings : &mut Settings) {
+        if self.device == Device::Gamepad && let Some(action) = self.waiting.take() {
+            settings.set_pad(action, pad);
+        }
+    }
+
     /// False if the player closes the menu.
     fn show(&mut self, ui : &mut Ui, settings : &mut Settings) -> bool {
         let content = |ui : &mut Ui| {
             ui.heading("Kontroller");
+            ui.horizontal(|ui| {
+                for (device, name) in [(Device::Keyboard, "Klavye"), (Device::Gamepad, "Gamepad")] {
+                    if ui.selectable_value(&mut self.device, device, name).changed() {
+                        self.waiting = None;
+                    }
+                }
+            });
             ui.add_space(SPACING[1]);
             // Two actions next to each other, so that it is not too high
             let keys = Grid::new("keys").num_columns(6).min_col_width(COLUMN).spacing(SPACING).show(ui, |ui| {
@@ -118,16 +146,25 @@ impl Page {
             // The lines below would take the whole window
             ui.set_max_width(keys.response.rect.width());
             ui.add_space(SPACING[1]);
-            ui.weak("Sol fare düğmesi kalem, sağ fare düğmesi ikinci parmak.");
+            ui.weak(match self.device {
+                Device::Keyboard => "Sol fare düğmesi kalem, sağ fare düğmesi ikinci parmak.",
+                Device::Gamepad => "Sol çubuk yön tuşlarıyla aynı işi yapar. Kalem için fare gerekir.",
+            });
             ui.separator();
             ui.checkbox(&mut settings.soft, "Dokuları yumuşat");
+            ui.checkbox(&mut settings.full, "Tam ekran (F11)");
+            ui.horizontal(|ui| {
+                ui.label("Ses");
+                ui.add(Slider::new(&mut settings.volume, 0..=100).prefix("%"));
+            });
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Varsayılana dön").clicked() {
-                    (*settings, self.waiting) = (Settings::default(), None);
+                    settings.reset();
+                    self.waiting = None;
                 }
                 !ui.button("Kapat (F1)").clicked()
             }).inner
@@ -151,7 +188,10 @@ impl Page {
                 self.waiting = None;
             }
         } else {
-            ui.strong(settings.key(action).label());
+            ui.strong(match self.device {
+                Device::Keyboard => settings.key(action).label(),
+                Device::Gamepad => settings.pad(action).into(),
+            });
             if ui.button("değiştir").clicked() {
                 self.waiting = Some(action);
             }
@@ -223,17 +263,36 @@ mod tests {
         assert!(!player.page.key(KeyCode::Escape, None, &mut player.settings));
     }
 
+    /// The page of the gamepad waits for its buttons, not for keys.
+    #[test]
+    fn change_buttons() {
+        let mut player = Player::default();
+        player.page.pad(Pad::East, &mut player.settings);
+        player.click("değiştir", 0);
+        player.page.pad(Pad::East, &mut player.settings);
+        assert_eq!((player.page.waiting, &player.settings), (Some(0), &Settings::default()));
+        player.click("Gamepad", 0);
+        assert_eq!(player.page.waiting, None);
+        player.click("değiştir", 0);
+        assert!(player.page.key(KeyCode::KeyG, Some('g'), &mut player.settings));
+        assert_eq!(player.page.waiting, Some(0));
+        player.page.pad(Pad::East, &mut player.settings);
+        assert_eq!((player.page.waiting, player.settings.pad(0), player.settings.pad(1)), (None, "B / Daire", "A / Çarpı"));
+        assert_eq!(player.settings.key(0), Settings::default().key(0));
+    }
+
     /// The other buttons do what they say.
     #[test]
     fn other_buttons() {
         let mut player = Player::default();
         player.click("Dokuları yumuşat", 0);
-        assert!(!player.settings.soft);
+        player.click("Tam ekran (F11)", 0);
+        assert!(!player.settings.soft && player.settings.full);
         player.click("değiştir", 0);
         player.click("vazgeç", 0);
         assert_eq!(player.page.waiting, None);
         player.click("Varsayılana dön", 0);
-        assert!(player.settings == Settings::default() && !player.closed);
+        assert!(player.settings.full && player.settings.soft && !player.closed);
         player.click("Kapat (F1)", 0);
         assert!(player.closed);
     }

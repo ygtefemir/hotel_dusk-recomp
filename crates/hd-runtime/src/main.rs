@@ -2,6 +2,7 @@
 
 mod controls;
 mod menu;
+mod pad;
 mod screen;
 mod speaker;
 mod wav;
@@ -40,11 +41,12 @@ fn main() -> ExitCode {
     let result = match frames {
         None => {
             // A PC without speakers can still show the game
-            let speaker = speaker::open().inspect_err(|e| eprintln!("ses açılamadı, oyun sessiz: {e}")).ok();
+            let volume = speaker::Volume::default();
+            let speaker = speaker::open(volume.clone()).inspect_err(|e| eprintln!("ses açılamadı, oyun sessiz: {e}")).ok();
             let (speaker, _stream) = speaker.unzip();
             let sound = both(speaker, sound);
             let settings = Path::new(&path).with_extension("cfg");
-            window::run(settings, move |output, painter| start(Path::new(&path), None, Some(output), Some(painter), sound))
+            window::run(settings, volume, move |output, painter| start(Path::new(&path), None, Some(output), Some(painter), sound))
         }
         // The run stops when the last frame begins to be shown
         Some(frames) => {
