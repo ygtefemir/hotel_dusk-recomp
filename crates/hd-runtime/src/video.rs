@@ -139,7 +139,7 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         mem.io.show_buttons(mem.video.input.buttons);
         arm7::show_buttons(mem);
     } else if line == SCENE_START {
-        raster::check(mem.io.get(raster::DISP3DCNT), &mut mem.io.geometry);
+        raster::check(mem.io.rules.control, &mut mem.io.geometry);
         start_scene(mem);
     }
     mem.video.output = Some(output);

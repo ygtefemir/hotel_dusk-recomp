@@ -212,7 +212,7 @@ pub fn missing(io : &Io, scene : &Scene) -> Option<&'static str> {
     if scene.polygons.iter().any(|polygon| is_equal(polygon) && !is_mark(polygon, scene)) {
         return Some("ekran kartında eşit derinlik");
     }
-    if io.get(raster::DISP3DCNT) >> 3 & 1 == 0 && any(raster::is_translucent) {
+    if io.rules.control >> 3 & 1 == 0 && any(raster::is_translucent) {
         return Some("ekran kartında karıştırmasız saydamlık");
     }
     None
@@ -340,7 +340,7 @@ impl Painter {
 
     /// Sends everything that the shader reads.
     fn load(&mut self, io : &Io, vram : &Vram, scene : &Scene, lists : &Lists) {
-        let control = io.get(raster::DISP3DCNT) as u32;
+        let control = io.rules.control as u32;
         let mixing = {
             let mut shared = self.shared.lock().unwrap();
             shared.spared = STEPS[self.pace.step].1;
@@ -684,6 +684,7 @@ pub mod tests {
         mem.write16(raster::DISP3DCNT, 9);
         mem.write32(0x0400_0350, 31 << 16);
         mem.write32(0x0400_0354, 0x7FFF);
+        mem.io.take_scene();
         mem
     }
 
@@ -961,6 +962,7 @@ pub mod tests {
         mem.write16(raster::DISP3DCNT, 9);
         mem.write32(0x0400_0350, 31 << 16 | 0x2108);
         mem.write32(0x0400_0354, 0x7FFF);
+        mem.io.take_scene();
 
         // Pixels with a small and with a large difference, the latter by
         // whether the scene is flat

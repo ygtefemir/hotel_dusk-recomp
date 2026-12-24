@@ -17,6 +17,29 @@ const CLEAR_DEPTH : u32 = 0x0400_0354;
 /// Fully visible.
 const SOLID : i64 = 31;
 
+/// The registers that say how a whole scene is drawn. The hardware reads them
+/// at the start of VBlank, together with the scene: the game then already
+/// writes them for the next one. Source: melonDS, `GPU3D::VBlank` (GBATEK does
+/// not say it).
+#[derive(Clone, Copy, Default)]
+pub struct Rules {
+    pub control : u16,
+    alpha_test : u16,
+    clear_color : [u16; 2],
+    clear_depth : u16,
+}
+
+impl Rules {
+    pub fn new(io : &Io) -> Rules {
+        Rules {
+            control : io.get(DISP3DCNT),
+            alpha_test : io.get(ALPHA_TEST_REF),
+            clear_color : [CLEAR_COLOR, CLEAR_COLOR + 2].map(|addr| io.get(addr)),
+            clear_depth : io.get(CLEAR_DEPTH),
+        }
+    }
+}
+
 /// A pixel of the finished picture: 6 bits for each color, 5 for alpha.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Pixel {
@@ -49,10 +72,11 @@ pub fn check(control : u16, geometry : &mut Geometry) {
 
 /// What a pixel is before anything is drawn.
 pub fn background(io : &Io) -> Dot {
-    let depth = io.get(CLEAR_DEPTH) as i64 & 0x7FFF;
+    let depth = io.rules.clear_depth as i64 & 0x7FFF;
+    let [color, alpha] = io.rules.clear_color;
     Dot {
-        color : rgb(io.get(CLEAR_COLOR)).map(|value| value as i64),
-        alpha : io.get(CLEAR_COLOR + 2) as i64 & 0x1F,
+        color : rgb(color).map(|value| value as i64),
+        alpha : alpha as i64 & 0x1F,
         depth : depth * 0x200 + (depth + 1) / 0x8000 * 0x1FF,
         translucent : None,
     }
@@ -60,7 +84,7 @@ pub fn background(io : &Io) -> Dot {
 
 /// Only pixels with more alpha than this are drawn.
 pub fn smallest_alpha(io : &Io) -> i64 {
-    if io.get(DISP3DCNT) >> 2 & 1 == 1 { io.get(ALPHA_TEST_REF) as i64 & 0x1F } else { 0 }
+    if io.rules.control >> 2 & 1 == 1 { io.rules.alpha_test as i64 & 0x1F } else { 0 }
 }
 
 /// The solid polygons and the translucent ones, in the order in which they
@@ -80,7 +104,7 @@ pub fn in_order(scene : &Scene) -> (Vec<&Polygon>, Vec<&Polygon>) {
 
 /// `gpu` does the same with the graphics card.
 pub fn draw(io : &Io, vram : &Vram, scene : &Scene) -> Vec<Pixel> {
-    let control = io.get(DISP3DCNT);
+    let control = io.rules.control;
     let mut target = Target {
         dots : vec![background(io); WIDTH * HEIGHT],
         vram,
@@ -435,7 +459,7 @@ mod tests {
 
     fn picture(mem : &mut Memory) -> Vec<Pixel> {
         mem.write32(0x0400_0540, 0);
-        mem.io.geometry.vblank();
+        mem.io.take_scene();
         same_with_gpu(mem);
         draw(&mem.io, &mem.vram, &mem.io.geometry.ready)
     }
@@ -446,6 +470,7 @@ mod tests {
         let mut painter = gpu::tests::painter();
         let Some(painter) = painter.as_mut() else { return };
         mem.write32(CLEAR_COLOR, 31 << 16 | 0x2108);
+        mem.io.take_scene(); // the same scene again
         let scene = &mem.io.geometry.ready;
         assert_eq!(gpu::missing(&mem.io, scene), None);
         let (left, right) = (draw(&mem.io, &mem.vram, scene), painter.draw(mem, scene, &mut Default::default()));
@@ -453,6 +478,22 @@ mod tests {
             assert_eq!(left, right, "x {} y {}", at % WIDTH, at / WIDTH);
         }
         mem.write32(CLEAR_COLOR, 0);
+        mem.io.take_scene();
+    }
+
+    /// What the game writes after the start of VBlank is for the next scene.
+    #[test]
+    fn registers_belong_to_a_scene() {
+        let mut mem = memory();
+        rectangle(&mut mem, 31 << 16 | 0xC0, 0x1F, [-16, -16, 16, 16], 0);
+        rectangle(&mut mem, 15 << 16 | 0xC0, 0x7C00, [-16, -16, 16, 16], -8);
+        let mixed = picture(&mut mem);
+        mem.write16(DISP3DCNT, 1); // no blending
+        mem.write32(CLEAR_DEPTH, 0);
+        let draw = |mem : &Memory| super::draw(&mem.io, &mem.vram, &mem.io.geometry.ready);
+        assert!(draw(&mem) == mixed);
+        mem.io.take_scene();
+        assert!(draw(&mem) != mixed);
     }
 
     fn at(picture : &[Pixel], x : usize, y : usize) -> ([u32; 3], u32) {

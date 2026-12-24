@@ -4,6 +4,7 @@
 use crate::card::Card;
 use crate::geometry::Geometry;
 use crate::math;
+use crate::raster::Rules;
 use crate::report::current_function;
 use crate::timers::{CLOCKS_PER_LINE, Timers};
 use std::collections::{BTreeSet, VecDeque};
@@ -85,6 +86,8 @@ pub struct Io {
     last_received : u32,
     pub card : Card,
     pub geometry : Geometry,
+    /// For the scene that `geometry` has ready.
+    pub rules : Rules,
     timers : Timers,
     /// A DMA channel that was just switched on; its transfer needs all memory,
     /// so `Memory` runs it.
@@ -110,6 +113,7 @@ impl Default for Io {
             last_received : 0,
             card : Card::default(),
             geometry : Geometry::default(),
+            rules : Rules::default(),
             timers : Timers::default(),
             dma_start : None,
             references : Default::default(),
@@ -455,7 +459,7 @@ impl Io {
 
         if line == VBLANK_START {
             self.frame += 1;
-            self.geometry.vblank();
+            self.take_scene();
             self.request_geometry_interrupt();
             if status & 8 != 0 {
                 self.request_interrupt(0);
@@ -471,6 +475,12 @@ impl Io {
             self.request_interrupt(TIMER_INTERRUPT + n as u32);
         }
         line as usize
+    }
+
+    /// The 3D engine takes the finished scene, and the registers for it.
+    pub fn take_scene(&mut self) {
+        self.geometry.vblank();
+        self.rules = Rules::new(self);
     }
 
     fn report(&mut self, addr : u32, size : u32, write : bool, value : u32) {
