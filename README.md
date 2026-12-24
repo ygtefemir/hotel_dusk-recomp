@@ -1,0 +1,83 @@
+# Hotel Dusk: Room 215 Recompiled
+
+An unofficial PC version of the Nintendo DS game *Hotel Dusk: Room 215*. It is
+a static recompilation: the ARM9 code of the game is translated to C and
+compiled for the PC, and a runtime written in Rust does what the console did.
+
+**There are no game files here.** You need the ROM of your own copy, and the
+game is translated on your own PC. This project is not connected with Nintendo
+or Cing.
+
+## How to play
+
+1. You need the **European version** of the game as an `.nds` or `.zip` file. Its
+   game code is `AWIP`. Other versions do not work.
+2. Download the zip for Windows from the releases and unpack it into a folder.
+3. Start `HotelDusk.exe` and choose your ROM. The first start takes a few
+   seconds longer.
+
+It needs 64-bit Windows 10 or 11. Linux and the Steam Deck have not been tried.
+
+The two screens are the pages of a book, as on the console: the pen works on
+the right page.
+
+| | Keyboard and mouse | Gamepad (Xbox names) |
+| --- | --- | --- |
+| Pen | left button, or C | right stick and RT |
+| Second finger | right button, or V | L3 |
+| D-pad | arrow keys | D-pad or left stick |
+| A, B, X, Y | X, Z, S, A | A, B, X, Y |
+| L, R | Q, W | LB, RB |
+| START, SELECT | Enter, left Shift | Start, Select |
+| Close the lid | Space | LT |
+| Blow into the microphone | M | R3 |
+| Menu | F1 | Start and Select together |
+| Full screen | F11 | in the menu |
+
+Keys, picture, sound and language can be changed in the menu. Two puzzles need
+more than the pen: some want the console closed for a moment, and one wants two
+switches pushed together. For that, press the second finger on the first switch
+and the pen on the other.
+
+Saved games and settings are in the folder `data` next to the program.
+
+## What is different from the console
+
+- The 3D scenes are drawn by the graphics card in the size of the window, with
+  smooth textures if you like.
+- The camera stands still where it shook a little on the console.
+- The text, the puzzles and the speed are the same.
+
+## Building it
+
+You need Rust and, for the way below, the C compiler of Visual Studio.
+
+```
+cargo run --release -p hd-recomp -- <rom.nds> --translate
+cargo run --release -p hd-runtime -- <rom.nds>
+```
+
+The first command writes the translated code to `generated/`, which stays on
+your PC, and the second one compiles it into the program. The release for
+players is made by `tools/package.ps1`. It contains no code of the game: the
+program translates the ROM itself and compiles it with
+[TinyCC](https://bellard.org/tcc/).
+
+| | |
+| --- | --- |
+| `crates/hd-format` | the compressed files of the game |
+| `crates/hd-rom` | the parts of a ROM |
+| `crates/hd-arm` | the ARM and Thumb decoder |
+| `crates/hd-recomp` | finds the functions and translates them to C |
+| `crates/hd-runtime` | memory, graphics, sound and the rest of the console |
+
+Tests that need the ROM read its path from the environment variable `HD_ROM`
+and skip themselves without it.
+
+## Sources
+
+[GBATEK](https://problemkaputt.de/gbatek.htm), the ARM manuals, and
+[melonDS](https://github.com/melonDS-emu/melonDS),
+[N64Recomp](https://github.com/N64Recomp/N64Recomp) and
+[ds-decomp](https://github.com/AetiasHax/ds-decomp) to look things up. No code
+was copied from them.
