@@ -1,7 +1,7 @@
 //! The two 2D engines, drawn line by line. Source: GBATEK, "DS Video" and the
 //! "LCD" chapters of the GBA for what both have in common.
 
-use crate::{Memory, arm7};
+use crate::{Memory, arm7, legible};
 use crate::gpu::{self, Painter};
 use crate::io::{DISPCAPCNT, Io, POWCNT1};
 use crate::origin::{Origin, Origins, Tone};
@@ -142,6 +142,7 @@ pub fn line_started(mem : &mut Memory, line : usize) {
 /// The graphics card draws while the game goes on.
 fn start_scene(mem : &mut Memory) {
     finish_scene(mem);
+    legible::darken_number(mem);
     mem.video.origins.none();
     if let Some(painter) = &mut mem.video.painter {
         match gpu::missing(&mem.io, &mem.io.geometry.ready) {

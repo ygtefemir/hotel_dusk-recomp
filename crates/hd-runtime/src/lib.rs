@@ -8,6 +8,7 @@ mod dma;
 mod geometry;
 pub mod gpu;
 mod io;
+mod legible;
 mod math;
 mod memory;
 pub mod origin;
