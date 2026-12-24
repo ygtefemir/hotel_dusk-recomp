@@ -60,8 +60,8 @@ Saved games and settings are in the folder `data` next to the program.
 ## What is different from the console
 
 - The 3D scenes are drawn by the graphics card in the size of the window, with
-  smooth textures if you like. Drawings and text are enlarged along their lines
-  instead of being blurred.
+  smooth textures if you like. Drawings are enlarged along their lines instead
+  of being blurred, and the letters of the text are drawn as smooth lines.
 - The camera stands still where it shook a little on the console.
 - The text, the puzzles and the speed are the same.
 
