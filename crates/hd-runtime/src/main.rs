@@ -15,18 +15,22 @@ mod window;
 
 use hd_runtime::gpu::Painter;
 use hd_runtime::video::Output;
-use hd_runtime::{Card, Cpu, Memory, Save, SoundOutput, call, library, report, settings};
+use hd_runtime::{Card, Cpu, Memory, Save, SoundOutput, call, language, library, report, say, settings};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Size of the ROM header in RAM. GBATEK, "DS Cartridge Header".
 const HEADER_SIZE : usize = 0x170;
 
-const USAGE : &str = "kullanım: hd-runtime <rom.nds> [kare sayısı [son karenin resmi.bmp]] [ses.wav]
+const USAGE : &str = "kullanım / usage: hd-runtime <rom.nds> [kare sayısı [son karenin resmi.bmp]] [ses.wav]
           hd-runtime --prepare <rom.nds>
 kare sayısı verilirse pencere açılmaz";
 
 fn main() -> ExitCode {
+    language::detect();
+    if PACKAGE && let Ok(file) = settings_file(Path::new("")) {
+        language::set(controls::Settings::open(&file).english);
+    }
     let args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -53,15 +57,15 @@ fn run(mut args : Vec<String>) -> Result<(), String> {
         },
         None => return Err(USAGE.into()),
     };
-    let sound = sound.map(|file| wav::save_sound(&file).map_err(|e| format!("{file} yazılamadı: {e}"))).transpose()?;
+    let sound = sound.map(|file| wav::save_sound(&file).map_err(|e| say!("{file} yazılamadı: {e}", "{file} could not be written: {e}"))).transpose()?;
     match frames {
         None => {
             // A PC without speakers can still show the game
             let volume = speaker::Volume::default();
-            let speaker = speaker::open(volume.clone()).inspect_err(|e| eprintln!("ses açılamadı, oyun sessiz: {e}")).ok();
+            let speaker = speaker::open(volume.clone()).inspect_err(|e| eprintln!("{}", say!("ses açılamadı, oyun sessiz: {e}", "no sound: {e}"))).ok();
             let (speaker, _stream) = speaker.unzip();
             let sound = both(speaker, sound);
-            let settings = beside(&path, "cfg")?;
+            let settings = settings_file(&path)?;
             window::run(settings, volume, move |output, painter| start(&path, None, Some(output), Some(painter), sound))
         }
         // The run stops when the last frame begins to be shown
@@ -77,10 +81,16 @@ fn run(mut args : Vec<String>) -> Result<(), String> {
 /// The program for players, see the feature in Cargo.toml.
 const PACKAGE : bool = cfg!(feature = "package");
 
-/// The file for the saved games or the settings that belong to a ROM: next to
-/// it, or for players in the folder of the program.
-fn beside(rom : &Path, end : &str) -> Result<PathBuf, String> {
-    let file = rom.with_extension(end);
+/// The settings: for players one file with a name that RecompLauncher knows,
+/// otherwise one next to each ROM.
+fn settings_file(rom : &Path) -> Result<PathBuf, String> {
+    if PACKAGE { Ok(player::folder()?.join("settings.ini")) } else { Ok(rom.with_extension("cfg")) }
+}
+
+/// The saved games that belong to a ROM: next to it, or for players in the
+/// folder of the program.
+fn save_file(rom : &Path) -> Result<PathBuf, String> {
+    let file = rom.with_extension("sav");
     if !PACKAGE {
         return Ok(file);
     }
@@ -97,10 +107,9 @@ fn show(message : &str) {
 /// Gets the game ready without starting it, for programs that install games.
 /// The lines are those that RecompLauncher reads, see docs/DEVELOPERS.md there.
 fn prepare_only(path : &Path) -> Result<(), String> {
-    let code = prepare::read(path).and_then(|rom| prepare::code(&rom));
+    let code = prepare::read_rom(path).and_then(|rom| prepare::code(&rom));
     let code = code.inspect_err(|reason| println!("wrong-input game {reason}"))?;
     prepare::library(code, &player::folder()?, |part, text| println!("progress {part} {text}"))?;
-    println!("progress 1 Hazır");
     Ok(())
 }
 
@@ -123,11 +132,11 @@ fn start(
     painter : Option<Painter>,
     sound : Option<SoundOutput>,
 ) -> Result<(), String> {
-    let rom = prepare::read(path)?;
+    let rom = prepare::read_rom(path)?;
     if cfg!(not(has_generated)) {
         library::load(&prepare::library(prepare::code(&rom)?, &player::folder()?, |_, text| eprintln!("{text}"))?)?;
     }
-    boot(rom, Save::open(beside(path, "sav")?)?, frames, output, painter, sound)
+    boot(rom, Save::open(save_file(path)?)?, frames, output, painter, sound)
 }
 
 /// Fills memory the way the console does before it starts a game, then runs

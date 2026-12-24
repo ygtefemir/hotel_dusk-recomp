@@ -1,5 +1,6 @@
 //! Explains where the game stopped.
 
+use crate::say;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const TRACE_SIZE : usize = 32;
@@ -28,10 +29,13 @@ pub fn current_function() -> u32 {
 pub fn install(show : fn(&str)) {
     std::panic::set_hook(Box::new(move |info| {
         let message = info.payload_as_str().unwrap_or("bilinmeyen hata");
-        let mut text = format!("DURDU: {message}\nson girilen fonksiyonlar, en yenisi önce:\n");
+        let mut text = say!(
+            "DURDU: {message}\nson girilen fonksiyonlar, en yenisi önce:\n",
+            "STOPPED: {message}\nthe functions that ran last, newest first:\n"
+        );
         let functions : Vec<u32> = recent().collect();
         for group in functions.chunk_by(|a, b| a == b) {
-            let times = if group.len() > 1 { format!("  ({} kez)", group.len()) } else { String::new() };
+            let times = if group.len() > 1 { say!("  ({} kez)", "  ({} times)", group.len()) } else { String::new() };
             text += &format!("  {:#010x}{times}\n", group[0]);
         }
         eprint!("\n{text}");

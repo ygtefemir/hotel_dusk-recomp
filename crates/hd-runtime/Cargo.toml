@@ -31,6 +31,10 @@ libloading = "0.8"
 rfd = "0.18"
 # Gamepads
 gilrs = "0.11"
+# ROMs are often kept in a zip
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# The language of the player
+sys-locale = "0.3"
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

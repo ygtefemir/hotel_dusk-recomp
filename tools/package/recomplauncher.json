@@ -1,24 +1,73 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Hotel Dusk: Room 215",
+  "name": "Hotel Dusk: Room 215 Recompiled",
+  "repo": "ygtefemir/hotel_dusk-recomp",
   "inputs": [
     {
       "id": "game",
-      "label": "Hotel Dusk: Room 215 (Europe, .nds)",
+      "label": "Your European copy of Hotel Dusk: Room 215 (.nds or .zip)",
+      "help": "Only the European version works. Its game code is AWIP.",
       "role": "game",
-      "formats": [{ "type": "file", "extensions": ["nds"] }]
+      "formats": [{ "type": "file", "extensions": ["nds", "zip"] }],
+      "check": { "ids": ["AWIP"] }
     }
   ],
   "prepare": {
     "program": ["HotelDusk.exe"],
     "args": ["--prepare", "{input:game}"],
-    "label": "Translating the game"
+    "label": "Translating the game for your PC",
+    "done": ["{data}/cache/game.dll"]
   },
   "start": {
     "program": ["HotelDusk.exe"],
     "args": ["{input:game}"]
   },
+  "config": [
+    {
+      "format": "ini",
+      "file": [{ "path": "{data}/settings.ini" }]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Full Screen",
+      "help": "F11 switches it in the game.",
+      "choices": [
+        { "label": "Off", "set": { "FULLSCREEN": "no" } },
+        { "label": "On", "set": { "FULLSCREEN": "yes" } }
+      ],
+      "defaults": { "FULLSCREEN": "no" }
+    },
+    {
+      "id": "smooth",
+      "label": "Smooth Textures",
+      "help": "Off shows the pixels of the console.",
+      "choices": [
+        { "label": "On", "set": { "SMOOTH": "yes" } },
+        { "label": "Off", "set": { "SMOOTH": "no" } }
+      ],
+      "defaults": { "SMOOTH": "yes" }
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "slider": { "key": "VOLUME", "min": 0, "max": 100, "step": 5 },
+      "defaults": { "VOLUME": "100" }
+    },
+    {
+      "id": "language",
+      "label": "Menu Language",
+      "help": "The language of the F1 menu. The game follows the ROM.",
+      "choices": [
+        { "label": "Same as Windows", "set": { "LANGUAGE": "auto" } },
+        { "label": "English", "set": { "LANGUAGE": "en" } },
+        { "label": "Türkçe", "set": { "LANGUAGE": "tr" } }
+      ],
+      "defaults": { "LANGUAGE": "auto" }
+    }
+  ],
   "saves": ["{data}/*.sav"],
   "folders": { "logs": [{ "path": "{data}" }] },
   "system": { "windows": { "version": "10" } }

@@ -1,12 +1,12 @@
 //! What the player can change in the menu: a key and a button of the gamepad
-//! for each action, the picture and the sound. Kept in a text file next to the
-//! ROM.
+//! for each action, the picture, the sound and the language. Kept in a text file.
 
 use gilrs::Button as Pad;
+use hd_runtime::{language, say};
 use std::path::Path;
 use winit::keyboard::KeyCode;
 
-/// What the player can do besides using the pen.
+/// What the player can do besides using the mouse.
 #[derive(Clone, Copy)]
 pub enum Action {
     /// A bit of the buttons.
@@ -15,11 +15,16 @@ pub enum Action {
     Lid,
     /// Blows into the microphone.
     Blow,
+    /// Presses the pen down where the mouse is. The right stick of a gamepad
+    /// moves it.
+    Press,
+    /// Presses a second finger down that stays there.
+    Pin,
 }
 
-pub const ACTIONS : usize = 14;
+pub const ACTIONS : usize = 16;
 
-/// The actions with their names in the file and in the menu, and the key and
+/// The actions with their names in the file and in the Turkish menu, and the key and
 /// the button of a gamepad they have at first. On an Xbox gamepad A, B, X and Y
 /// are printed on the same buttons. Bits: GBATEK, "GBA Keypad Input"; X and Y come after those.
 /// A button for a direction is the one that points there while the console is
@@ -38,13 +43,16 @@ const LIST : [(&str, &str, Action, KeyCode, Pad); ACTIONS] = [
     ("LEFT", "Sol", Action::Button(1 << 6), KeyCode::ArrowLeft, Pad::DPadLeft),
     ("RIGHT", "Sağ", Action::Button(1 << 7), KeyCode::ArrowRight, Pad::DPadRight),
     ("LID", "Kapağı kapat", Action::Lid, KeyCode::Space, Pad::LeftTrigger2),
-    ("BLOW", "Mikrofona üfle", Action::Blow, KeyCode::KeyM, Pad::RightTrigger2),
+    ("BLOW", "Mikrofona üfle", Action::Blow, KeyCode::KeyM, Pad::RightThumb),
+    ("PEN", "Kalem", Action::Press, KeyCode::KeyC, Pad::RightTrigger2),
+    ("FINGER", "İkinci parmak", Action::Pin, KeyCode::KeyV, Pad::LeftThumb),
 ];
 
-/// The lines of the file for `Settings::soft`, `full` and `volume`.
+/// The lines of the file for the other settings.
 const SOFT : &str = "SMOOTH";
 const FULL : &str = "FULLSCREEN";
 const VOLUME : &str = "VOLUME";
+const LANGUAGE : &str = "LANGUAGE";
 /// Begins the lines for the gamepad.
 const PAD : &str = "PAD ";
 
@@ -98,6 +106,43 @@ pub const PADS : [(Pad, &str); 16] = [
     (Pad::DPadRight, "Sağ yön"),
 ];
 
+/// The names above in the language of the player.
+fn translated(name : &'static str) -> &'static str {
+    if language::is_english() { in_english(name) } else { name }
+}
+
+fn in_english(name : &'static str) -> &'static str {
+    match name {
+        "Yukarı" => "Up",
+        "Aşağı" => "Down",
+        "Sol" => "Left",
+        "Sağ" => "Right",
+        "Kapağı kapat" => "Close the lid",
+        "Mikrofona üfle" => "Blow",
+        "Kalem" => "Pen",
+        "İkinci parmak" => "Second finger",
+        "Boşluk" => "Space",
+        "Geri silme" => "Backspace",
+        "Sol Shift" => "Left Shift",
+        "Sağ Shift" => "Right Shift",
+        "Sol Ctrl" => "Left Ctrl",
+        "Sağ Ctrl" => "Right Ctrl",
+        "Yukarı ok" => "Up arrow",
+        "Aşağı ok" => "Down arrow",
+        "Sol ok" => "Left arrow",
+        "Sağ ok" => "Right arrow",
+        "A / Çarpı" => "A / Cross",
+        "B / Daire" => "B / Circle",
+        "X / Kare" => "X / Square",
+        "Y / Üçgen" => "Y / Triangle",
+        "Yukarı yön" => "D-pad up",
+        "Aşağı yön" => "D-pad down",
+        "Sol yön" => "D-pad left",
+        "Sağ yön" => "D-pad right",
+        _ => name,
+    }
+}
+
 /// A key by its place on the keyboard, and what is printed on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key {
@@ -112,26 +157,27 @@ impl Key {
     pub fn new(code : KeyCode, typed : Option<char>) -> Option<Key> {
         let (_, label) = KEYS.iter().find(|(key, _)| *key == code)?;
         let letter = typed.filter(|c| label.chars().count() == 1 && !c.is_whitespace() && !c.is_control());
-        Some(Key { code, letter : letter.map(upper) })
+        Some(Key { code, letter : letter.map(|letter| upper(letter, code)) })
     }
 
     pub fn label(&self) -> String {
-        let name = || KEYS.iter().find(|(key, _)| *key == self.code).map_or("?", |(_, label)| label).to_string();
+        let name = || KEYS.iter().find(|(key, _)| *key == self.code).map_or("?", |(_, label)| translated(label)).to_string();
         self.letter.map_or_else(name, String::from)
     }
 }
 
-/// The capital letter, as it is in Turkish.
-fn upper(letter : char) -> char {
+/// The capital letter. On Turkish keyboards the i with a dot is not where it is
+/// on the others, and it keeps the dot.
+fn upper(letter : char, code : KeyCode) -> char {
     match letter {
-        'i' => 'İ',
+        'i' if code != KeyCode::KeyI => 'İ',
         _ => Some(letter.to_uppercase()).filter(|all| all.len() == 1).and_then(|mut all| all.next()).unwrap_or(letter),
     }
 }
 
 /// The name of an action in the menu.
 pub fn name(action : usize) -> &'static str {
-    LIST[action].1
+    translated(LIST[action].1)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +190,8 @@ pub struct Settings {
     pub full : bool,
     /// In percent.
     pub volume : u8,
+    /// The language of the menu.
+    pub english : bool,
 }
 
 impl Default for Settings {
@@ -154,6 +202,7 @@ impl Default for Settings {
             soft : true,
             full : false,
             volume : 100,
+            english : language::is_english(),
         }
     }
 }
@@ -167,9 +216,9 @@ fn give<T : Copy>(all : &mut [T; ACTIONS], action : usize, new : T, same : impl 
 }
 
 impl Settings {
-    /// Back to the start, but the window keeps its size.
+    /// Back to the start, but the window keeps its size and the language.
     pub fn reset(&mut self) {
-        *self = Settings { full : self.full, ..Settings::default() };
+        *self = Settings { full : self.full, english : self.english, ..Settings::default() };
     }
 
     pub fn key(&self, action : usize) -> Key {
@@ -182,7 +231,7 @@ impl Settings {
 
     /// The name of the button of an action.
     pub fn pad(&self, action : usize) -> &'static str {
-        PADS.iter().find(|(pad, _)| *pad == self.pads[action]).map_or("?", |(_, label)| label)
+        PADS.iter().find(|(pad, _)| *pad == self.pads[action]).map_or("?", |(_, label)| translated(label))
     }
 
     /// The button has to be one of `PADS`.
@@ -206,7 +255,7 @@ impl Settings {
     }
 
     pub fn save(&self, path : &Path) -> Result<(), String> {
-        std::fs::write(path, self.write()).map_err(|e| format!("{} yazılamadı: {e}", path.display()))
+        std::fs::write(path, self.write()).map_err(|e| say!("{} yazılamadı: {e}", "{} could not be written: {e}", path.display()))
     }
 
     /// Lines like `A = KeyX X`: action, place of the key, letter on the key.
@@ -221,6 +270,8 @@ impl Settings {
                 SOFT => settings.soft = word != "no",
                 FULL => settings.full = word == "yes",
                 VOLUME => settings.volume = word.parse().map_or(settings.volume, |volume : u8| volume.min(100)),
+                // Everything else is the language of the PC
+                LANGUAGE if ["en", "tr"].contains(&word) => settings.english = word == "en",
                 _ => {}
             }
             if let Some(name) = name.strip_prefix(PAD) {
@@ -245,7 +296,9 @@ impl Settings {
         });
         let pads = LIST.iter().zip(&self.pads).map(|((name, ..), pad)| format!("{PAD}{name} = {pad:?}\n"));
         let [soft, full] = [self.soft, self.full].map(|on| if on { "yes" } else { "no" });
-        keys.chain(pads).chain([format!("{SOFT} = {soft}\n{FULL} = {full}\n{VOLUME} = {}\n", self.volume)]).collect()
+        let language = if self.english { "en" } else { "tr" };
+        let rest = format!("{SOFT} = {soft}\n{FULL} = {full}\n{VOLUME} = {}\n{LANGUAGE} = {language}\n", self.volume);
+        keys.chain(pads).chain([rest]).collect()
     }
 }
 
@@ -286,7 +339,7 @@ mod tests {
     /// What is written is read back, also after keys have changed places.
     #[test]
     fn file() {
-        let mut settings = Settings { soft : false, full : true, volume : 35, ..Settings::default() };
+        let mut settings = Settings { soft : false, full : true, volume : 35, english : true, ..Settings::default() };
         settings.set_pad(0, Pad::RightThumb);
         settings.set_pad(3, Pad::East);
         settings.set_key(3, Key::new(KeyCode::Quote, Some('i')).unwrap());
@@ -302,6 +355,7 @@ mod tests {
         let odd = Settings::read("VOLUME = 101\nPAD A = Mode\nPAD C = South\nPAD B = South\n");
         assert_eq!((odd.volume, odd.pads[..2].to_vec()), (100, vec![Pad::East, Pad::South]));
         assert_eq!(Settings::read("VOLUME = -1\n").volume, 100);
+        assert_eq!(["en", "tr", "auto"].map(|word| Settings::read(&format!("LANGUAGE = {word}")).english), [true, false, false]);
     }
 
     /// Every action has a button of its own at first, and that can also be
@@ -314,7 +368,7 @@ mod tests {
             assert_eq!(settings.pads.iter().position(|other| *other == pad), Some(n));
         }
         assert!(matches!(settings.pad_action(Pad::South), Some(Action::Button(1))));
-        assert!(settings.pad_action(Pad::LeftThumb).is_none());
+        assert!(settings.pad_action(Pad::Mode).is_none());
         settings.set_pad(0, Pad::East);
         assert_eq!([0, 1].map(|n| settings.pad(n)), ["B / Daire", "A / Çarpı"]);
     }
@@ -325,10 +379,13 @@ mod tests {
         let label = |code, typed| Key::new(code, typed).map(|key| key.label());
         assert_eq!(label(KeyCode::Quote, Some('i')).as_deref(), Some("İ"));
         assert_eq!(label(KeyCode::KeyI, Some('ı')).as_deref(), Some("I"));
+        assert_eq!(label(KeyCode::KeyI, Some('i')).as_deref(), Some("I"));
         assert_eq!(label(KeyCode::Semicolon, Some('ş')).as_deref(), Some("Ş"));
         assert_eq!(label(KeyCode::Semicolon, None).as_deref(), Some(";"));
         assert_eq!(label(KeyCode::Space, Some(' ')).as_deref(), Some("Boşluk"));
         assert_eq!(label(KeyCode::Numpad4, Some('4')).as_deref(), Some("Num 4"));
+        let names = LIST.iter().map(|action| action.1).chain(KEYS.iter().map(|key| key.1)).chain(PADS.map(|pad| pad.1));
+        names.for_each(|name| assert!(in_english(name).is_ascii(), "{name}"));
         assert_eq!([label(KeyCode::F1, None), label(KeyCode::Escape, None)], [None, None]);
     }
 }

@@ -1,7 +1,7 @@
 Hotel Dusk: Room 215, PC sürümü (resmi değildir)
 
 Bu pakette oyun yok. Oynamak için kendi oyununun ROM'u gerekiyor:
-Avrupa sürümü, .nds dosyası, oyun kodu AWIP.
+Avrupa sürümü, .nds ya da .zip dosyası, oyun kodu AWIP.
 
 BAŞLATMAK
 1. Zip'i bir klasöre aç. Program zip'in içinden çalışmaz.
@@ -10,21 +10,23 @@ BAŞLATMAK
 Program son seçtiğin ROM'u hatırlar. Başka bir ROM için dosyayı
 HotelDusk.exe'nin üstüne sürükle ya da data\rom.txt dosyasını sil.
 
-TUŞLAR
-Fare             kalem (sağ tuş ikinci parmak)
-Ok tuşları       yön tuşları
-X, Z, S, A       A, B, X, Y
-Q, W             L, R
-Enter, Shift     START, SELECT
-Boşluk           kapağı kapatıp açar
-M                mikrofona üfler
-F1               menü: tuşlar, gamepad, ses, görüntü
-F11              tam ekran
+TUŞLAR (F1 menüsünden değişir)
+                   KLAVYE VE FARE      GAMEPAD (Xbox)
+Kalem              sol düğme ya da C   sağ çubuk ve RT
+İkinci parmak      sağ düğme ya da V   L3
+Yön tuşları        ok tuşları          D-pad ya da sol çubuk
+A, B, X, Y         X, Z, S, A          A, B, X, Y
+L, R               Q, W                LB, RB
+START, SELECT      Enter, sol Shift    Start, Select
+Kapağı kapatmak    Boşluk              LT
+Mikrofona üflemek  M                   R3
+Menü               F1                  Start ve Select birlikte
+Tam ekran          F11                 menüden
 
 DOSYALAR
 Kayıtlar ve ayarlar data klasöründe durur. Paketi güncellerken bu klasörü
-sakla. Program bir hatayla kapanırsa nedeni data\hata.log dosyasındadır.
-data klasöründeki game-....dll dosyası oyunun kodunu içerir, paylaşma.
+sakla. Program bir hatayla kapanırsa nedeni data\error.log dosyasındadır.
+data\cache klasöründe oyunun çevrilmiş kodu var, onu paylaşma.
 
 LİSANSLAR
 Kodu TinyCC derler (LGPL 2.1). Lisansı ve kaynak kodu licenses klasöründe,

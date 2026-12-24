@@ -1,0 +1,33 @@
+Hotel Dusk: Room 215 for the PC (unofficial)
+
+The game is not in this package. To play you need the ROM of your own copy:
+the European version, as an .nds or .zip file, with the game code AWIP.
+
+START
+1. Unpack the zip into a folder. The program does not run inside of the zip.
+2. Open HotelDusk.exe and choose your ROM. The first time, the code of the
+   game is translated on your PC, which takes a few seconds.
+The program remembers your ROM. For another one, drop the file on
+HotelDusk.exe or delete data\rom.txt.
+
+CONTROLS (the F1 menu changes them)
+                   KEYBOARD AND MOUSE  GAMEPAD (Xbox)
+Pen                left button or C    right stick and RT
+Second finger      right button or V   L3
+D-pad              arrow keys          D-pad or left stick
+A, B, X, Y         X, Z, S, A          A, B, X, Y
+L, R               Q, W                LB, RB
+START, SELECT      Enter, left Shift   Start, Select
+Close the lid      Space               LT
+Blow (microphone)  M                   R3
+Menu               F1                  Start and Select together
+Full screen        F11                 in the menu
+
+FILES
+Saved games and settings are in the folder data. Keep it when you update. If
+the program stops with an error, data\error.log says why. data\cache holds the
+translated code of the game: do not share it.
+
+LICENSES
+TinyCC compiles the code (LGPL 2.1). Its license and source code are in the
+folder licenses, with the licenses of the other libraries in the program.

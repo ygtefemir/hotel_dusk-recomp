@@ -32,7 +32,7 @@ imports! {
 pub fn load(path : &Path) -> Result<(), String> {
     // SAFETY: the library was compiled from our own header, so its names stand
     // for what is written here. Nothing in it runs before this is done.
-    unsafe { connect(path) }.map_err(|e| format!("{} yüklenemedi: {e}", path.display()))
+    unsafe { connect(path) }.map_err(|e| crate::say!("{} yüklenemedi: {e}", "{} could not be loaded: {e}", path.display()))
 }
 
 unsafe fn connect(path : &Path) -> Result<(), Error> {

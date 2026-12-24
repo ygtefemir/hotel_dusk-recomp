@@ -59,9 +59,11 @@ impl Save {
         let mut save = Save::default();
         match fs::read(&path) {
             Ok(data) if data.len() == SIZE => save.data = data,
-            Ok(data) => return Err(format!("{}: kayıt {SIZE} bayt olmalı, bu {} bayt", path.display(), data.len())),
+            Ok(data) => return Err(crate::say!(
+                    "{}: kayıt {SIZE} bayt olmalı, bu {} bayt",
+                    "{}: a save has {SIZE} bytes, this has {}", path.display(), data.len())),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{} okunamadı: {e}", path.display())),
+            Err(e) => return Err(crate::say!("{} okunamadı: {e}", "{} could not be read: {e}", path.display())),
         }
         save.path = Some(path);
         Ok(save)

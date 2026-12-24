@@ -64,7 +64,7 @@ impl Screen {
         let (adapter, device, queue) = gpu::open(&instance, Some(&surface))?;
 
         let (width, height) = (window_size.width.max(1), window_size.height.max(1));
-        let mut config = surface.get_default_config(&adapter, width, height).ok_or("ekran kartı pencereye çizemiyor")?;
+        let mut config = surface.get_default_config(&adapter, width, height).ok_or(hd_runtime::say!("ekran kartı pencereye çizemiyor", "the graphics card cannot draw in the window"))?;
         // The colors of the game go to the window as they are
         let formats = surface.get_capabilities(&adapter).formats;
         config.format = formats.into_iter().find(|format| !format.is_srgb()).unwrap_or(config.format);
@@ -157,7 +157,7 @@ impl Screen {
                 self.surface.configure(&self.device, &self.config);
                 return Ok(());
             }
-            Lost | Validation => return Err("ekran kartıyla bağlantı koptu".into()),
+            Lost | Validation => return Err(hd_runtime::say!("ekran kartıyla bağlantı koptu", "the graphics card is gone")),
         };
         let view = target.texture.create_view(&Default::default());
         let bindings = self.bindings();

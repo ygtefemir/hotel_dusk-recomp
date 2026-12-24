@@ -12,6 +12,7 @@ use crate::screen::{Place, Screen};
 use crate::speaker::Volume;
 use gilrs::Button as Pad;
 use hd_runtime::gpu::Painter;
+use hd_runtime::{language, say};
 use hd_runtime::video::{HEIGHT, Input, Output, Pen, Screens, Shown, WIDTH};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -73,6 +74,9 @@ enum Finger {
     /// The right mouse button stays where it was pressed: a second finger,
     /// for the switches that have to be pushed together.
     Pinned,
+    /// The same two for keys and the gamepad.
+    KeyMouse,
+    KeyPinned,
     /// A finger on the monitor.
     Touch(u64),
 }
@@ -88,6 +92,11 @@ fn middle(fingers : impl Iterator<Item = (u8, u8)>) -> Pen {
 const MENU : KeyCode = KeyCode::F1;
 /// Switches between a window and the whole monitor.
 const FULL : KeyCode = KeyCode::F11;
+/// Together they do the same as `MENU`.
+const PAD_MENU : [Pad; 2] = [Pad::Start, Pad::Select];
+
+/// How far the stick moves the pen in a second, in pixels of the book.
+const PEN_SPEED : f32 = 260.0;
 
 /// Shared by the window and the game, which run in threads of their own.
 struct Shared {
@@ -105,8 +114,8 @@ type Link = Arc<(Mutex<Shared>, Condvar)>;
 enum Event {
     /// The game has a new picture.
     Picture,
-    /// The buttons of the gamepad that are held now.
-    Pad(Vec<Pad>),
+    /// The player did something with the gamepad.
+    Pad(pad::State),
     Ended,
 }
 
@@ -130,7 +139,7 @@ pub fn run(path : PathBuf, volume : Volume, game : impl FnOnce(Output, Painter) 
         let _ = proxy.send_event(Event::Picture);
     });
     let pads = events.create_proxy();
-    pad::watch(move |held| pads.send_event(Event::Pad(held)).is_ok());
+    pad::watch(move |state| pads.send_event(Event::Pad(state)).is_ok());
     let start = move |painter| {
         std::thread::spawn(move || {
             let _end = end;
@@ -138,9 +147,13 @@ pub fn run(path : PathBuf, volume : Volume, game : impl FnOnce(Output, Painter) 
         })
     };
 
+    let mut settings = Settings::open(&path);
+    language::set(settings.english);
+    // RecompLauncher says so when the player sits in front of a television
+    settings.full |= std::env::var("RECOMPLAUNCHER_MODE").is_ok_and(|mode| mode == "bigpicture");
     let mut book = Book {
         shared,
-        settings : Settings::open(&path),
+        settings,
         path,
         volume,
         start : Some(Box::new(start)),
@@ -158,7 +171,7 @@ pub fn run(path : PathBuf, volume : Volume, game : impl FnOnce(Output, Painter) 
     events.run_app(&mut book).map_err(|e| e.to_string())?;
     book.result?;
     if let Some(game) = book.game.filter(|_| book.ended) {
-        return game.join().unwrap_or_else(|_| Err("oyun durdu".into()));
+        return game.join().unwrap_or_else(|_| Err(say!("oyun durdu", "the game stopped")));
     }
     std::process::exit(0) // the game never ends by itself
 }
@@ -205,7 +218,7 @@ impl ApplicationHandler<Event> for Book {
                 self.open.iter().for_each(|(window, ..)| window.request_redraw());
             }
             Err(error) => {
-                self.result = Err(format!("pencere açılamadı: {error}"));
+                self.result = Err(say!("pencere açılamadı: {error}", "the window could not be opened: {error}"));
                 events.exit();
             }
         }
@@ -214,16 +227,17 @@ impl ApplicationHandler<Event> for Book {
     fn user_event(&mut self, events : &ActiveEventLoop, event : Event) {
         match event {
             Event::Picture => self.open.iter().for_each(|(window, ..)| window.request_redraw()),
-            Event::Pad(held) => {
-                let Some((window, _, menu)) = &mut self.open else { return };
-                let old = self.settings.clone();
+            Event::Pad(state) => {
+                let Some((window, _, menu)) = &self.open else { return };
                 // Another program may be in front
-                let held = if window.has_focus() { held } else { Vec::new() };
-                held.iter().filter(|pad| !self.pads.contains(pad)).for_each(|pad| menu.pad(*pad, &mut self.settings));
-                self.stale.retain(|pad| held.contains(pad));
-                self.pads = held;
-                let is_open = menu.is_open;
-                self.settle(is_open, old);
+                let has_focus = window.has_focus();
+                let (was_open, old) = (menu.is_open, self.settings.clone());
+                if has_focus && state.motion != [0.0; 2] {
+                    self.steer(state.motion);
+                }
+                self.pad(if has_focus { state.held } else { Vec::new() });
+                self.settle(was_open, old);
+                self.quit(events);
             }
             Event::Ended => {
                 self.ended = true;
@@ -249,7 +263,7 @@ impl ApplicationHandler<Event> for Book {
                 self.is_dark &= screens.is_none();
                 let drawing = match menu.is_open {
                     true => Some(menu.draw(window, &mut self.settings)),
-                    false => self.is_dark.then(|| menu.note(window, "Oyun hazırlanıyor...")),
+                    false => self.is_dark.then(|| menu.note(window, &say!("Oyun hazırlanıyor...", "Getting the game ready..."))),
                 };
                 if let Err(error) = screen.show(drawing) {
                     self.result = Err(error);
@@ -257,8 +271,12 @@ impl ApplicationHandler<Event> for Book {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = Some(position);
-                self.fingers.iter_mut().filter(|(finger, _)| *finger == Finger::Mouse).for_each(|(_, at)| *at = position);
+                // The stick moves the mouse by parts of a pixel, which are
+                // missing in this answer to it
+                let is_answer = |at : PhysicalPosition<f64>| (at.x - position.x).abs() < 1.0 && (at.y - position.y).abs() < 1.0;
+                if !self.mouse.is_some_and(is_answer) {
+                    self.mouse = Some(position);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let finger = match button {
@@ -295,15 +313,56 @@ impl ApplicationHandler<Event> for Book {
             _ => {}
         }
         self.settle(was_open, old);
+        self.quit(events);
     }
 }
 
 impl Book {
+    /// Moves the mouse like the stick of the gamepad says, inside of the window.
+    fn steer(&mut self, motion : [f32; 2]) {
+        let Some((window, screen, _)) = &self.open else { return };
+        let (place, size) = (screen.place(), window.inner_size());
+        // It begins in the middle of the page that feels the pen
+        let start = (PAGE_WIDTH as f32 * 1.5 + GAP as f32, BOOK_HEIGHT as f32 / 2.0);
+        let start = PhysicalPosition::new(place.left + start.0 * place.scale, place.top + start.1 * place.scale).cast();
+        let at = steered(self.mouse.unwrap_or(start), motion.map(|part| part * PEN_SPEED * place.scale), size);
+        self.mouse = Some(at);
+        // Without this the pen still works, but nobody sees where it is
+        let _ = window.set_cursor_position(at);
+    }
+
+    /// These buttons of the gamepad are held now.
+    fn pad(&mut self, held : Vec<Pad>) {
+        let Some((window, _, menu)) = &mut self.open else { return };
+        let is_new = |pad : &Pad| !self.pads.contains(pad);
+        for pad in held.iter().copied().filter(is_new) {
+            if menu.is_open && menu.pad(pad, &mut self.settings) {
+                continue;
+            }
+            if PAD_MENU.contains(&pad) && PAD_MENU.iter().all(|pad| held.contains(pad)) || menu.is_open && pad == Pad::East {
+                menu.set_open(!menu.is_open);
+            }
+        }
+        let clicks = |pads : &[Pad]| pads.contains(&Pad::South);
+        if menu.is_open && clicks(&held) != clicks(&self.pads) && let Some(mouse) = self.mouse {
+            menu.click(window, mouse, clicks(&held));
+        }
+        self.stale.retain(|pad| held.contains(pad));
+        self.pads = held;
+    }
+
+    fn quit(&self, events : &ActiveEventLoop) {
+        if self.open.as_ref().is_some_and(|(.., menu)| menu.quits()) {
+            events.exit();
+        }
+    }
+
     /// After every event: follows the settings if they are not the `old` ones
     /// any more, and tells the game what the player does.
     fn settle(&mut self, was_open : bool, old : Settings) {
         let Some((window, screen, menu)) = &mut self.open else { return };
         if self.settings != old {
+            language::set(self.settings.english);
             apply(&self.settings, window, screen, &self.volume);
             menu.set_error(self.settings.save(&self.path).err());
         }
@@ -316,14 +375,16 @@ impl Book {
         if menu.is_open != was_open || self.settings != old {
             window.request_redraw();
         }
+        let pads : Vec<Pad> = self.pads.iter().copied().filter(|pad| !self.stale.contains(pad)).collect();
+        let held = held(&self.settings, &self.keys, &pads);
+        self.mouse.into_iter().for_each(|mouse| follow(&mut self.fingers, &held, mouse));
         let place = screen.place();
         let pen = middle(self.fingers.iter().filter_map(|(_, at)| {
             let (x, y) = in_book(*at, place);
             pen(x, y)
         }));
         let mut shared = self.shared.0.lock().unwrap();
-        let pads : Vec<Pad> = self.pads.iter().copied().filter(|pad| !self.stale.contains(pad)).collect();
-        shared.input = Input { pen, ..input(&self.settings, &self.keys, &pads) };
+        shared.input = Input { pen, ..input(&held) };
         shared.paused = menu.is_open;
         self.shared.1.notify_one();
     }
@@ -340,17 +401,38 @@ fn apply(settings : &Settings, window : &Window, screen : &Screen, volume : &Vol
 }
 
 /// What the held keys and buttons do.
-fn input(settings : &Settings, keys : &[KeyCode], pads : &[Pad]) -> Input {
-    let mut input = Input::default();
+fn held(settings : &Settings, keys : &[KeyCode], pads : &[Pad]) -> Vec<Action> {
     let keys = keys.iter().filter_map(|key| settings.action(*key));
-    for action in keys.chain(pads.iter().filter_map(|pad| settings.pad_action(*pad))) {
+    keys.chain(pads.iter().filter_map(|pad| settings.pad_action(*pad))).collect()
+}
+
+/// What the game gets of that, without the pen.
+fn input(held : &[Action]) -> Input {
+    let mut input = Input::default();
+    for action in held {
         match action {
             Action::Button(button) => input.buttons |= button,
             Action::Lid => input.lid_closed = true,
             Action::Blow => input.blowing = true,
+            Action::Press | Action::Pin => {}
         }
     }
     input
+}
+
+/// Moves the fingers that go where the mouse goes, and presses or lifts those
+/// that belong to keys and buttons.
+fn follow(fingers : &mut Vec<(Finger, PhysicalPosition<f64>)>, held : &[Action], mouse : PhysicalPosition<f64>) {
+    fingers.iter_mut().filter(|(finger, _)| *finger == Finger::Mouse).for_each(|(_, at)| *at = mouse);
+    press(fingers, Finger::KeyMouse, held.iter().any(|action| matches!(action, Action::Press)).then_some(mouse));
+    let pinned = fingers.iter().find(|(finger, _)| *finger == Finger::KeyPinned).map_or(mouse, |(_, at)| *at);
+    press(fingers, Finger::KeyPinned, held.iter().any(|action| matches!(action, Action::Pin)).then_some(pinned));
+}
+
+/// Where something in the window is after it was moved. It stays inside.
+fn steered(at : PhysicalPosition<f64>, [x, y] : [f32; 2], size : PhysicalSize<u32>) -> PhysicalPosition<f64> {
+    let inside = |at : f64, by : f32, size : u32| (at + by as f64).clamp(0.0, size.saturating_sub(1) as f64);
+    PhysicalPosition::new(inside(at.x, x, size.width), inside(at.y, y, size.height))
 }
 
 /// Puts a finger down or moves it. Without a place it is lifted.
@@ -476,6 +558,24 @@ mod tests {
         assert_eq!([2, 1, 0].map(|n| middle(places[..n].iter().copied())), [Some((240, 96)), Some((250, 48)), None]);
     }
 
+    /// The pen of the gamepad goes with the mouse, its second finger does not,
+    /// and both go up with their buttons.
+    #[test]
+    fn fingers_of_the_gamepad() {
+        let at = PhysicalPosition::new;
+        let mut fingers = Vec::new();
+        follow(&mut fingers, &[Action::Pin, Action::Lid], at(1.0, 2.0));
+        follow(&mut fingers, &[Action::Pin, Action::Press], at(3.0, 4.0));
+        follow(&mut fingers, &[Action::Pin, Action::Press], at(5.0, 6.0));
+        assert!(fingers == [(Finger::KeyMouse, at(5.0, 6.0)), (Finger::KeyPinned, at(1.0, 2.0))]);
+        follow(&mut fingers, &[Action::Press], at(5.0, 6.0));
+        assert!(fingers == [(Finger::KeyMouse, at(5.0, 6.0))]);
+        follow(&mut fingers, &[], at(5.0, 6.0));
+        assert!(fingers.is_empty());
+        let steered = |motion| steered(at(10.0, 20.5), motion, PhysicalSize::new(100, 50));
+        assert_eq!([steered([0.25, -0.5]), steered([-20.0, 99.0])], [at(10.25, 20.0), at(0.0, 49.0)]);
+    }
+
     /// The mouse points at the same pixel in a window of any size.
     #[test]
     fn mouse_follows_the_size() {
@@ -512,9 +612,10 @@ mod tests {
     fn held_keys() {
         let settings = Settings::default();
         let held = [KeyCode::KeyX, KeyCode::KeyG, KeyCode::Space, KeyCode::ArrowUp];
-        assert!(input(&settings, &held, &[]) == Input { buttons : 1 << 0 | 1 << 4, lid_closed : true, ..Input::default() });
-        assert!(input(&settings, &[KeyCode::KeyM], &[]) == Input { blowing : true, ..Input::default() });
-        let both = input(&settings, &[KeyCode::ArrowUp], &[Pad::South, Pad::DPadUp, Pad::LeftThumb]);
+        let input = |keys : &[KeyCode], pads : &[Pad]| input(&super::held(&settings, keys, pads));
+        assert!(input(&held, &[]) == Input { buttons : 1 << 0 | 1 << 4, lid_closed : true, ..Input::default() });
+        assert!(input(&[KeyCode::KeyM], &[]) == Input { blowing : true, ..Input::default() });
+        let both = input(&[KeyCode::ArrowUp], &[Pad::South, Pad::DPadUp, Pad::Mode]);
         assert!(both == Input { buttons : 1 << 0 | 1 << 4, ..Input::default() });
     }
 
