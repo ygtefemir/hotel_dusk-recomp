@@ -5,7 +5,7 @@
 @group(0) @binding(0) var picture : texture_2d<u32>;
 @group(0) @binding(1) var large : texture_2d_array<f32>;
 @group(0) @binding(2) var blend : sampler;
-// 1: the pixels of the picture are mixed, too
+// 1: the picture is enlarged with `between_pixels` of edges.wgsl
 @group(0) @binding(3) var<uniform> soft : u32;
 
 struct Corner {
@@ -50,18 +50,35 @@ fn color_of(pixel : vec2i, at : vec2f) -> vec3f {
     return color;
 }
 
+// Whether the color comes from a large picture, which has all details already
+fn is_large(pixel : vec2i) -> bool {
+    let last = vec2i(textureDimensions(picture)) - 1;
+    return textureLoad(picture, clamp(pixel, vec2i(0), last), 0).z != 0;
+}
+
+fn smooth_color(at : vec2f) -> vec3f {
+    let first = vec2i(floor(at - 0.5));
+    var pixels : array<vec4f, 16>;
+    for (var n = 0; n < 16; n++) {
+        pixels[n] = vec4f(color_of(first - 1 + vec2i(n % 4, n / 4), at), 1);
+    }
+    return between_pixels(&pixels, fract(at - 0.5)).rgb;
+}
+
 // Every plain pixel of the picture stays a sharp square, unless `soft` is on.
 // Only on the border of two of them, in the width of one pixel of the window,
 // their colors are mixed: without that some squares would be wider than others
-// when the factor is not a whole number. `soft` mixes them all the way from the
-// middle of one to the middle of the next.
+// when the factor is not a whole number.
 @fragment
 fn color(corner : Corner) -> @location(0) vec4f {
     let at = corner.at * vec2f(textureDimensions(picture));
     let border = round(at);
-    let width = select(fwidth(at), vec2f(1), soft == 1);
-    let second = clamp((at - border) / width + 0.5, vec2f(0), vec2f(1));
+    let second = clamp((at - border) / fwidth(at) + 0.5, vec2f(0), vec2f(1));
     let pixel = vec2i(border);
+    let large_only = is_large(pixel - 1) && is_large(pixel) && is_large(pixel - vec2i(1, 0)) && is_large(pixel - vec2i(0, 1));
+    if soft == 1 && !large_only {
+        return vec4f(smooth_color(at), 1);
+    }
     var color = vec3f(0);
     for (var n = 0; n < 4; n++) {
         let side = vec2i(n & 1, n >> 1);

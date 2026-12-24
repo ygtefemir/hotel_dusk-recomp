@@ -13,7 +13,7 @@ pub enum Action {
     Button(u16),
     /// Keeps the console closed while the key is held. Some puzzles want that.
     Lid,
-    /// Blows into the microphone.
+    /// The microphone hears somebody blow.
     Blow,
     /// Presses the pen down where the mouse is. The right stick of a gamepad
     /// moves it.
@@ -43,7 +43,7 @@ const LIST : [(&str, &str, Action, KeyCode, Pad); ACTIONS] = [
     ("LEFT", "Sol", Action::Button(1 << 6), KeyCode::ArrowLeft, Pad::DPadLeft),
     ("RIGHT", "Sağ", Action::Button(1 << 7), KeyCode::ArrowRight, Pad::DPadRight),
     ("LID", "Kapağı kapat", Action::Lid, KeyCode::Space, Pad::LeftTrigger2),
-    ("BLOW", "Mikrofona üfle", Action::Blow, KeyCode::KeyM, Pad::RightThumb),
+    ("BLOW", "Mikrofon sesi", Action::Blow, KeyCode::KeyM, Pad::RightThumb),
     ("PEN", "Kalem", Action::Press, KeyCode::KeyC, Pad::RightTrigger2),
     ("FINGER", "İkinci parmak", Action::Pin, KeyCode::KeyV, Pad::LeftThumb),
 ];
@@ -118,7 +118,7 @@ fn in_english(name : &'static str) -> &'static str {
         "Sol" => "Left",
         "Sağ" => "Right",
         "Kapağı kapat" => "Close the lid",
-        "Mikrofona üfle" => "Blow",
+        "Mikrofon sesi" => "Mic sound",
         "Kalem" => "Pen",
         "İkinci parmak" => "Second finger",
         "Boşluk" => "Space",

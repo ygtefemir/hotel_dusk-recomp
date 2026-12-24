@@ -424,16 +424,28 @@ fn soft_texel(polygon : Polygon, at : vec2i, used : vec4i) -> vec4f {
     return vec4f(vec3f(rgb(found.color)) / 63, 1) * f32(found.alpha) / 31;
 }
 
-// Like `color`, but with a mix of the four pixels of the texture around the
-// place.
-fn soft_color(polygon : Polygon, point : Point) -> vec4f {
+// The mix of the pixels of a texture around a place. `step` is how far it is
+// to the place of the next pixel of the window, in pixels of the texture.
+fn soft_mix(polygon : Polygon, point : Point, step : f32) -> vec4f {
     let at = point.texture / 16 - 0.5;
-    let first = floor(at);
-    let part = at - first;
-    let n = vec2i(first);
+    let part = fract(at);
+    let n = vec2i(floor(at));
+    if step < 1 {
+        // Enlarged
+        var pixels : array<vec4f, 16>;
+        for (var k = 0; k < 16; k++) {
+            pixels[k] = soft_texel(polygon, n - 1 + vec2i(k % 4, k / 4), point.used);
+        }
+        return between_pixels(&pixels, part);
+    }
     let upper = mix(soft_texel(polygon, n, point.used), soft_texel(polygon, n + vec2i(1, 0), point.used), part.x);
     let lower = mix(soft_texel(polygon, n + vec2i(0, 1), point.used), soft_texel(polygon, n + 1, point.used), part.x);
-    let mixed = mix(upper, lower, part.y);
+    return mix(upper, lower, part.y);
+}
+
+// Like `color`, but with a mix of the pixels of the texture.
+fn soft_color(polygon : Polygon, point : Point, step : f32) -> vec4f {
+    let mixed = soft_mix(polygon, point, step);
     let texel = mixed.rgb / max(mixed.a, 0.001);
 
     let vertex = point.color / 63;
@@ -453,9 +465,10 @@ fn soft_color(polygon : Polygon, point : Point) -> vec4f {
 
 // Red, green and blue from 0 to 1, alpha from 0 to 31
 fn large_color(point : Point) -> vec4f {
+    let steps = fwidth(point.texture) / 16;
     let polygon = polygons[point.polygon];
     if settings.soft == 1 && settings.textures == 1 && (polygon.texture >> 26 & 7) != 0 {
-        let color = soft_color(polygon, point);
+        let color = soft_color(polygon, point, max(steps.x, steps.y));
         if color.a < f32(settings.smallest_alpha) + 0.5 {
             discard;
         }

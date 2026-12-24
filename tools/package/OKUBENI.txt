@@ -19,7 +19,7 @@ A, B, X, Y         X, Z, S, A          A, B, X, Y
 L, R               Q, W                LB, RB
 START, SELECT      Enter, sol Shift    Start, Select
 Kapağı kapatmak    Boşluk              LT
-Mikrofona üflemek  M                   R3
+Mikrofon sesi      M                   R3
 Menü               F1                  Start ve Select birlikte
 Tam ekran          F11                 menüden
 

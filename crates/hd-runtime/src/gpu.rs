@@ -120,7 +120,7 @@ pub fn open(instance : &Instance, surface : Option<&Surface>) -> Result<(Adapter
 impl Painter {
     pub fn new(device : Device, queue : Queue, shared : Arc<Mutex<Large>>) -> Painter {
         let layout = layout(&device);
-        let shader = device.create_shader_module(include_wgsl!("gpu.wgsl"));
+        let shader = shader(&device, concat!(include_str!("edges.wgsl"), include_str!("gpu.wgsl")));
         let drawing = |large : bool| {
             let pipeline = |kind| pipeline(&device, &layout, &shader, kind, large);
             Drawing {
@@ -405,6 +405,11 @@ fn half(bits : u16) -> f32 {
     if exponent == 0 { 0.0 } else { f32::from_bits((exponent as u32 + 112) << 23 | digits << 13) }
 }
 
+/// A shader from its text.
+pub fn shader(device : &Device, text : &str) -> ShaderModule {
+    device.create_shader_module(ShaderModuleDescriptor { label : None, source : ShaderSource::Wgsl(text.into()) })
+}
+
 fn buffer(device : &Device, size : usize, usage : BufferUsages) -> Buffer {
     let usage = usage | BufferUsages::COPY_DST;
     device.create_buffer(&BufferDescriptor { label : None, size : size as u64, usage, mapped_at_creation : false })
@@ -541,10 +546,10 @@ pub mod tests {
     }
 
     /// Draws a scene and gives the small and the large picture back.
-    fn both_pictures(painter : &mut Painter, scale : u32, soft : bool, scene : &Scene) -> (Vec<Pixel>, Vec<[u8; 4]>) {
+    fn both_pictures(painter : &mut Painter, scale : u32, soft : bool, mem : &Memory, scene : &Scene) -> (Vec<Pixel>, Vec<[u8; 4]>) {
         let mut origins = Origins::default();
         *painter.shared.lock().unwrap() = Large { scale, soft, pictures : None };
-        let small = painter.draw(&textured_memory(), scene, &mut origins);
+        let small = painter.draw(mem, scene, &mut origins);
         let pictures = std::mem::take(&mut *painter.shared.lock().unwrap()).pictures.unwrap();
         let large = colors(painter, &pictures, origins.scene(0, 0).parts[0].0 >> 16 & 7);
         (small, large)
@@ -566,7 +571,7 @@ pub mod tests {
             ],
             ..Scene::default()
         };
-        let (small, large) = both_pictures(painter, SCALE, false, &scene);
+        let (small, large) = both_pictures(painter, SCALE, false, &textured_memory(), &scene);
         let width = WIDTH * SCALE as usize;
         for (at, color) in large.iter().enumerate().take(95 * SCALE as usize * width) {
             let pixel = small[at / width / SCALE as usize * WIDTH + at % width / SCALE as usize];
@@ -582,8 +587,8 @@ pub mod tests {
         }
     }
 
-    /// Between the middles of two pixels of a texture their colors are mixed,
-    /// and nothing from outside of the polygon gets in.
+    /// The colors of an enlarged texture stay between those of the four nearest
+    /// pixels, and nothing from outside of the polygon gets in.
     #[test]
     fn soft_picture() {
         const SCALE : usize = 4;
@@ -591,34 +596,73 @@ pub mod tests {
         let Some(painter) = painter.as_mut() else { return };
         let slanted = polygon(&[[0, 100], [0, 190], [90, 190]], 100, 31 << 16, 0);
         let scene = Scene { polygons : vec![square(20, 5000, 31 << 16), slanted], ..Scene::default() };
-        let (small, large) = both_pictures(painter, SCALE as u32, true, &scene);
-        let solid = |x : usize, y : usize| small[y * WIDTH + x];
+        let (small, large) = both_pictures(painter, SCALE as u32, true, &textured_memory(), &scene);
         let mut checked = 0;
         for (y, x) in (10 * SCALE..73 * SCALE).flat_map(|y| (20 * SCALE..119 * SCALE).map(move |x| (y, x))) {
-            // The first of the four pixels, and the part of the next one
-            let place = |at : usize, first : usize, last : usize| {
-                let at = (at as f32 + 0.5) / SCALE as f32 - 0.5;
-                let low = at.floor();
-                ([low, low + 1.0].map(|n| (n.max(0.0) as usize).clamp(first, last)), at - low)
-            };
-            let ((columns, right), (rows, down)) = (place(x, 20, 119), place(y, 10, 89));
-            let four = rows.map(|y| columns.map(|x| solid(x, y)));
+            let four = nearest(x, y, SCALE).0.map(|(x, y)| small[y * WIDTH + x].color);
             // Where the two triangles of the square meet, the graphics card
             // looks half a pixel away
             let along = (90 * SCALE) as f32 - 0.8 * (x as f32 - (20 * SCALE) as f32);
             // A hole shows the empty background, which is black
-            if (along - y as f32).abs() < 2.0 || four.iter().flatten().any(|pixel| pixel.color == [0; 3]) {
+            if (along - y as f32).abs() < 2.0 || four.contains(&[0; 3]) {
                 continue;
             }
-            let mix = |a : f32, b : f32, part : f32| a + (b - a) * part;
             for (n, &found) in large[y * WIDTH * SCALE + x][..3].iter().enumerate() {
-                let [upper, lower] = four.map(|row| mix(row[0].color[n] as f32, row[1].color[n] as f32, right));
-                let wanted = mix(upper, lower, down) * 255.0 / 63.0;
-                assert!((wanted - found as f32).abs() < 6.0, "{x} {y}: {wanted} {found}");
+                let [least, most] = [four.iter().map(|c| c[n]).min(), four.iter().map(|c| c[n]).max()].map(|c| c.unwrap() as f32 * 255.0 / 63.0);
+                assert!((least - 6.0..most + 6.0).contains(&(found as f32)), "{x} {y}: {least} {most} {found}");
             }
             checked += 1;
         }
         assert!(checked > 5000, "{checked}");
+    }
+
+    /// A slanted line in a texture is closer to a straight one than with a mix
+    /// of the four nearest pixels.
+    #[test]
+    fn straight_lines() {
+        const SCALE : usize = 4;
+        let mut painter = painter();
+        let Some(painter) = painter.as_mut() else { return };
+        for slope in [0.3, 0.5, 1.0, 2.0] {
+            // White below the line, black above it
+            let is_white = |x : f32, y : f32| y - 32.0 > (x - 50.0) * slope;
+            let mut mem = textured_memory();
+            mem.write32(0x0400_0240, 0x8080);
+            for (y, x) in (0..64).flat_map(|y| (0..128).map(move |x| (y, x))) {
+                let color = if is_white(x as f32 + 0.5, y as f32 + 0.5) { 0xFFFF } else { 0x8000 };
+                mem.write16(0x0680_0000 + (y * 128 + x) * 2, color);
+            }
+            mem.write32(0x0400_0240, 0x8B83);
+            let mut whole = square(20, 5000, 31 << 16);
+            whole.corners.iter_mut().for_each(|corner| corner.values[..3].fill(63));
+            // Without something else the scene is flat and has no large picture
+            let other = polygon(&[[0, 100], [0, 190], [90, 190]], 100, 31 << 16, 0);
+            let scene = Scene { polygons : vec![whole, other], ..Scene::default() };
+            let (small, large) = both_pictures(painter, SCALE as u32, true, &mem, &scene);
+            let mut errors = [0.0; 2];
+            for (y, x) in (12 * SCALE..70 * SCALE).flat_map(|y| (22 * SCALE..117 * SCALE).map(move |x| (y, x))) {
+                let place = |at : usize, start : f32| (at as f32 + 0.5) / SCALE as f32 - start;
+                let wanted = is_white(place(x, 20.0), place(y, 10.0)) as u32 as f32;
+                let (four, [right, down]) = nearest(x, y, SCALE);
+                let four = four.map(|(x, y)| small[y * WIDTH + x].color[0] as f32 / 63.0);
+                let [upper, lower] = [0, 2].map(|n| four[n] + (four[n + 1] - four[n]) * right);
+                errors[0] += (upper + (lower - upper) * down - wanted).abs();
+                errors[1] += (large[y * WIDTH * SCALE + x][0] as f32 / 255.0 - wanted).abs();
+            }
+            assert!(errors[1] < errors[0] * 0.8, "{slope}: {errors:?}");
+        }
+    }
+
+    /// The four pixels of the `square` at 20 around a place in the large
+    /// picture, and how far it is from the first one to the next ones.
+    fn nearest(x : usize, y : usize, scale : usize) -> ([(usize, usize); 4], [f32; 2]) {
+        let place = |at : usize, first : usize, last : usize| {
+            let at = (at as f32 + 0.5) / scale as f32 - 0.5;
+            let low = at.floor();
+            ([low, low + 1.0].map(|n| (n.max(0.0) as usize).clamp(first, last)), at - low)
+        };
+        let ((columns, right), (rows, down)) = (place(x, 20, 119), place(y, 10, 89));
+        ([0, 1, 2, 3].map(|n| (columns[n % 2], rows[n / 2])), [right, down])
     }
 
     /// Tiles in the size of the screen need no large picture, also in front of an

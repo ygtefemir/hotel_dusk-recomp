@@ -30,21 +30,22 @@ the right page.
 | L, R | Q, W | LB, RB |
 | START, SELECT | Enter, left Shift | Start, Select |
 | Close the lid | Space | LT |
-| Blow into the microphone | M | R3 |
+| Mic sound (blowing) | M | R3 |
 | Menu | F1 | Start and Select together |
 | Full screen | F11 | in the menu |
 
 Keys, picture, sound and language can be changed in the menu. Two puzzles need
 more than the pen: some want the console closed for a moment, and one wants two
-switches pushed together. For that, press the second finger on the first switch
-and the pen on the other.
+switches pushed up together. For that, hold the second finger on the first
+switch, press the pen on the other one and move it up.
 
 Saved games and settings are in the folder `data` next to the program.
 
 ## What is different from the console
 
 - The 3D scenes are drawn by the graphics card in the size of the window, with
-  smooth textures if you like.
+  smooth textures if you like. Drawings and text are enlarged along their lines
+  instead of being blurred.
 - The camera stands still where it shook a little on the console.
 - The text, the puzzles and the speed are the same.
 

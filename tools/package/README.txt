@@ -19,7 +19,7 @@ A, B, X, Y         X, Z, S, A          A, B, X, Y
 L, R               Q, W                LB, RB
 START, SELECT      Enter, left Shift   Start, Select
 Close the lid      Space               LT
-Blow (microphone)  M                   R3
+Mic sound          M                   R3
 Menu               F1                  Start and Select together
 Full screen        F11                 in the menu
 

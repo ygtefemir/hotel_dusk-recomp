@@ -226,7 +226,7 @@ fn texture(device : &Device, format : TextureFormat, size : (u32, u32), usage : 
 
 /// Draws one rectangle with `screen.wgsl`.
 fn pipeline(device : &Device, format : TextureFormat) -> RenderPipeline {
-    let shader = device.create_shader_module(include_wgsl!("screen.wgsl"));
+    let shader = gpu::shader(device, concat!(include_str!("edges.wgsl"), include_str!("screen.wgsl")));
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label : None,
         layout : None, // as the shader says
