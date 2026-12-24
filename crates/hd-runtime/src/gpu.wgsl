@@ -13,7 +13,8 @@ struct Settings {
     textures : u32,
     // Only pixels with more alpha than this are drawn
     smallest_alpha : i32,
-    // 1: the pixels of textures are mixed in the large pictures
+    // The pixels of textures are mixed in the large pictures: 1: the four
+    // nearest, 2: with smooth lines
     soft : u32,
 }
 
@@ -430,17 +431,19 @@ fn soft_mix(polygon : Polygon, point : Point, step : f32) -> vec4f {
     let at = point.texture / 16 - 0.5;
     let part = fract(at);
     let n = vec2i(floor(at));
-    if step < 1 {
-        // Enlarged
+    let a = soft_texel(polygon, n, point.used);
+    let b = soft_texel(polygon, n + vec2i(1, 0), point.used);
+    let c = soft_texel(polygon, n + vec2i(0, 1), point.used);
+    let d = soft_texel(polygon, n + 1, point.used);
+    // Enlarged
+    if settings.soft == 2 && step < 1 && has_line(a, b, c, d) {
         var pixels : array<vec4f, 16>;
         for (var k = 0; k < 16; k++) {
             pixels[k] = soft_texel(polygon, n - 1 + vec2i(k % 4, k / 4), point.used);
         }
         return between_pixels(&pixels, part);
     }
-    let upper = mix(soft_texel(polygon, n, point.used), soft_texel(polygon, n + vec2i(1, 0), point.used), part.x);
-    let lower = mix(soft_texel(polygon, n + vec2i(0, 1), point.used), soft_texel(polygon, n + 1, point.used), part.x);
-    return mix(upper, lower, part.y);
+    return plain_mix(a, b, c, d, part);
 }
 
 // Like `color`, but with a mix of the pixels of the texture.
@@ -467,7 +470,7 @@ fn soft_color(polygon : Polygon, point : Point, step : f32) -> vec4f {
 fn large_color(point : Point) -> vec4f {
     let steps = fwidth(point.texture) / 16;
     let polygon = polygons[point.polygon];
-    if settings.soft == 1 && settings.textures == 1 && (polygon.texture >> 26 & 7) != 0 {
+    if settings.soft != 0 && settings.textures == 1 && (polygon.texture >> 26 & 7) != 0 {
         let color = soft_color(polygon, point, max(steps.x, steps.y));
         if color.a < f32(settings.smallest_alpha) + 0.5 {
             discard;

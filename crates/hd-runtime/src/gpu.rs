@@ -14,6 +14,7 @@ use crate::raster::{self, PART_BITS, Pixel};
 use crate::video::{HEIGHT, WIDTH};
 use crate::vram::{Area, Vram};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use wgpu::*;
 
 /// Colors from 0 to 63, with room for the parts that mixing leaves.
@@ -49,8 +50,72 @@ pub struct Large {
     pub scale : u32,
     /// Mix the pixels of textures, so that they are no squares.
     pub soft : bool,
+    /// The graphics card is too slow to look for lines when it mixes.
+    pub plain : bool,
     /// The large pictures, by their number in `Origins`.
     pub pictures : Option<Texture>,
+}
+
+impl Large {
+    /// `soft` in the shaders.
+    pub fn mixing(&self) -> u32 {
+        match (self.soft, self.plain) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        }
+    }
+}
+
+/// A game that waits longer than this for a picture may get too slow: it has
+/// 16.7 ms for everything.
+const LONG_WAIT : Duration = Duration::from_millis(5);
+/// So many pictures are looked at together, and if so many of them are late, the
+/// next ones are less work. One late picture means nothing: Windows may have
+/// been busy.
+const WATCHED : u32 = 10;
+const TOO_MANY : u32 = 6;
+/// What the graphics card is spared, step by step: the largest scale, and
+/// whether lines are smooth.
+const STEPS : [(u32, bool); 5] = [(u32::MAX, true), (4, true), (4, false), (3, false), (2, false)];
+/// After so many good pictures in a row the last step is taken back. If that was
+/// wrong, the next time needs twice as many.
+const GOOD : u32 = 600;
+
+/// Makes the large pictures less work if the graphics card is too slow for them.
+struct Pace {
+    step : usize,
+    pictures : u32,
+    late : u32,
+    good : u32,
+    good_needed : u32,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace { step : 0, pictures : 0, late : 0, good : 0, good_needed : GOOD }
+    }
+}
+
+impl Pace {
+    /// The game had to wait for a picture.
+    fn waited(&mut self, time : Duration) {
+        let late = time > LONG_WAIT;
+        self.pictures += 1;
+        self.late += late as u32;
+        self.good = if late { 0 } else { self.good + 1 };
+        if self.pictures == WATCHED {
+            if self.late >= TOO_MANY && self.step + 1 < STEPS.len() {
+                self.step += 1;
+            }
+            (self.pictures, self.late) = (0, 0);
+        }
+        if self.good == self.good_needed && self.step > 0 {
+            self.step -= 1;
+            self.good = 0;
+            self.good_needed *= 2;
+        }
+    }
 }
 
 /// One size of the pictures.
@@ -75,6 +140,7 @@ pub struct Painter {
     /// are put together.
     large_targets : Option<[Texture; 2]>,
     shared : Arc<Mutex<Large>>,
+    pace : Pace,
     settings : Buffer,
     memory : Buffer,
     /// Polygons and their corners; replaced when a scene has more.
@@ -101,13 +167,19 @@ pub fn missing(io : &Io, scene : &Scene) -> Option<&'static str> {
     None
 }
 
+/// The way to the graphics cards. On Windows not Vulkan: with it the driver of
+/// NVIDIA needs minutes to prepare the shader of the small picture.
+pub fn instance() -> Instance {
+    let backends = if cfg!(windows) { Backends::DX12 } else { Backends::all() };
+    Instance::new(InstanceDescriptor { backends, ..InstanceDescriptor::new_without_display_handle() })
+}
+
 /// Opens the graphics card, for a window if there is one.
 pub fn open(instance : &Instance, surface : Option<&Surface>) -> Result<(Adapter, Device, Queue), String> {
-    // Of two graphics cards the one next to the processor: the small picture
-    // has a short way back. The NVIDIA driver also needs more than 20 seconds to
-    // prepare the shader of the small picture
+    // Of two graphics cards the faster one: the one next to the processor can be
+    // much too slow for a large monitor
     let options = RequestAdapterOptions {
-        power_preference : PowerPreference::LowPower,
+        power_preference : PowerPreference::HighPerformance,
         compatible_surface : surface,
         ..Default::default()
     };
@@ -121,22 +193,25 @@ impl Painter {
     pub fn new(device : Device, queue : Queue, shared : Arc<Mutex<Large>>) -> Painter {
         let layout = layout(&device);
         let shader = shader(&device, concat!(include_str!("edges.wgsl"), include_str!("gpu.wgsl")));
-        let drawing = |large : bool| {
-            let pipeline = |kind| pipeline(&device, &layout, &shader, kind, large);
-            Drawing {
-                solid : pipeline(Kind::Solid),
-                translucent : [false, true].map(|hides| pipeline(Kind::Translucent { id : 0, hides })),
-                corners : if large { MOST_CORNERS } else { 4 },
-                white : if large { 63.0 } else { 1.0 },
-            }
-        };
+        // Preparing a shader takes seconds, so all of them are done at once
+        let [small, large] = std::thread::scope(|threads| {
+            let pipelines = [false, true].map(|large| {
+                let kinds = [Kind::Solid, Kind::Translucent { id : 0, hides : false }, Kind::Translucent { id : 0, hides : true }];
+                let (device, layout, shader) = (&device, &layout, &shader);
+                kinds.map(|kind| threads.spawn(move || pipeline(device, layout, shader, kind, large)))
+            });
+            // Only a bug in the shader makes it panic, and then the game cannot go on
+            pipelines.map(|pipelines| pipelines.map(|thread| thread.join().unwrap()))
+        });
+        let drawing = |[solid, first, second] : [RenderPipeline; 3], corners, white| Drawing { solid, translucent : [first, second], corners, white };
         Painter {
-            small : drawing(false),
-            large : drawing(true),
+            small : drawing(small, 4, 1.0),
+            large : drawing(large, MOST_CORNERS, 63.0),
             colors : target(&device, COLORS, 1, 1, 1, TextureUsages::COPY_SRC),
             depths : target(&device, DEPTHS, 1, 1, 1, TextureUsages::empty()),
             large_targets : None,
             shared,
+            pace : Pace::default(),
             settings : buffer(&device, 32, BufferUsages::UNIFORM),
             memory : buffer(&device, MEMORY_SIZE, BufferUsages::STORAGE),
             lists : [0; 2].map(|_| buffer(&device, 0x1_0000, BufferUsages::STORAGE)),
@@ -179,7 +254,7 @@ impl Painter {
 
     fn draw_large(&mut self, io : &Io, steps : &[(Kind, u32, u32)], origins : &mut Origins) {
         let mut shared = self.shared.lock().unwrap();
-        let scale = shared.scale;
+        let scale = shared.scale.min(STEPS[self.pace.step].0);
         if scale == 0 {
             return;
         }
@@ -210,13 +285,18 @@ impl Painter {
     /// Sends everything that the shader reads.
     fn load(&mut self, io : &Io, vram : &Vram, scene : &Scene, lists : &Lists) {
         let control = io.get(raster::DISP3DCNT) as u32;
+        let mixing = {
+            let mut shared = self.shared.lock().unwrap();
+            shared.plain = !STEPS[self.pace.step].1;
+            shared.mixing()
+        };
         let settings = [
             (WIDTH as f32).to_bits(),
             (HEIGHT as f32).to_bits(),
             scene.depth_is_w as u32,
             control & 1,
             raster::smallest_alpha(io) as u32,
-            self.shared.lock().unwrap().soft as u32,
+            mixing,
         ];
         self.queue.write_buffer(&self.settings, 0, &bytes(&settings));
         let (textures, palettes) = self.bytes.split_at_mut(TEXTURE_SIZE);
@@ -285,12 +365,14 @@ impl Painter {
     /// Waits for the small picture. The large one may still be drawn.
     pub fn finish(&mut self) -> Result<Vec<Pixel>, String> {
         let lost = "ekran kartı resmi vermedi";
+        let start = Instant::now();
         let (tell, answer) = std::sync::mpsc::channel();
         self.picture.map_async(MapMode::Read, .., move |result| {
             let _ = tell.send(result);
         });
         self.device.poll(PollType::Wait { submission_index : self.submission.take(), timeout : None }).map_err(|e| e.to_string())?;
         answer.recv().map_err(|_| lost)?.map_err(|e| e.to_string())?;
+        self.pace.waited(start.elapsed());
         let pixels = {
             let picture = self.picture.get_mapped_range(..).map_err(|e| e.to_string())?;
             picture.as_chunks::<COLOR_SIZE>().0.iter().map(pixel).collect()
@@ -502,8 +584,7 @@ pub mod tests {
     /// without a graphics card; the tests are skipped there.
     pub fn painter() -> MutexGuard<'static, Option<Painter>> {
         static PAINTER : LazyLock<Mutex<Option<Painter>>> = LazyLock::new(|| {
-            let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
-            let card = open(&instance, None).inspect_err(|e| eprintln!("ekran kartı yok, atlandı: {e}")).ok();
+            let card = open(&instance(), None).inspect_err(|e| eprintln!("ekran kartı yok, atlandı: {e}")).ok();
             Mutex::new(card.map(|(_, device, queue)| Painter::new(device, queue, Default::default())))
         });
         PAINTER.lock().unwrap_or_else(PoisonError::into_inner)
@@ -548,7 +629,9 @@ pub mod tests {
     /// Draws a scene and gives the small and the large picture back.
     fn both_pictures(painter : &mut Painter, scale : u32, soft : bool, mem : &Memory, scene : &Scene) -> (Vec<Pixel>, Vec<[u8; 4]>) {
         let mut origins = Origins::default();
-        *painter.shared.lock().unwrap() = Large { scale, soft, pictures : None };
+        *painter.shared.lock().unwrap() = Large { scale, soft, ..Large::default() };
+        // The tests before this one may have kept the graphics card busy
+        painter.pace = Pace::default();
         let small = painter.draw(mem, scene, &mut origins);
         let pictures = std::mem::take(&mut *painter.shared.lock().unwrap()).pictures.unwrap();
         let large = colors(painter, &pictures, origins.scene(0, 0).parts[0].0 >> 16 & 7);
@@ -614,6 +697,21 @@ pub mod tests {
             checked += 1;
         }
         assert!(checked > 5000, "{checked}");
+    }
+
+    /// Only a graphics card that is late again and again gets less work. It gets
+    /// more again after a while, and after a second failure only much later.
+    #[test]
+    fn slow_card_gets_less_work() {
+        let mut pace = Pace::default();
+        let mut watch = |late : u32, pictures : u32| {
+            (0..pictures).for_each(|n| pace.waited(if n % WATCHED < late { 2 * LONG_WAIT } else { LONG_WAIT }));
+            pace.step
+        };
+        assert_eq!([watch(TOO_MANY - 1, WATCHED), watch(TOO_MANY, WATCHED)], [0, 1]);
+        assert_eq!([watch(0, GOOD - WATCHED), watch(0, WATCHED)], [1, 0]);
+        assert_eq!([watch(WATCHED, WATCHED), watch(0, GOOD), watch(0, GOOD)], [1, 1, 0]);
+        assert_eq!(watch(WATCHED, 9 * WATCHED), STEPS.len() - 1);
     }
 
     /// A slanted line in a texture is closer to a straight one than with a mix

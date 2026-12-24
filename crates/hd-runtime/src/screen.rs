@@ -40,8 +40,11 @@ pub struct Screen {
     config : SurfaceConfiguration,
     device : Device,
     queue : Queue,
-    pipeline : RenderPipeline,
+    /// Draws `enlarged`, then the window.
+    pipelines : [RenderPipeline; 2],
     picture : Texture,
+    /// The picture with smooth lines.
+    enlarged : Texture,
     /// The large pictures that the parts of `picture` are in.
     large : Texture,
     sampler : Sampler,
@@ -51,15 +54,22 @@ pub struct Screen {
     shared : Arc<Mutex<Large>>,
 }
 
+const ENLARGED : TextureFormat = TextureFormat::Rgba8Unorm;
+
 /// Larger pictures than this would be more work than one can see.
-const LARGEST_SCALE : u32 = 8;
+const LARGEST_SCALE : u32 = 6;
+
+/// Finding the lines of a picture is slow. From this size on the rest of the
+/// way is only a mix, so that a larger monitor does not mean more work. A window
+/// that fills a monitor of 1920x1080 is just below.
+const LARGEST_ENLARGED : f32 = 4.5;
 
 impl Screen {
     /// For pictures of `size`. The painter draws the 3D scenes with the same
     /// graphics card, so that the window can use its pictures.
     pub fn new(window : Arc<Window>, size : (u32, u32)) -> Result<(Screen, Painter), String> {
         let window_size = window.inner_size();
-        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let instance = gpu::instance();
         let surface = instance.create_surface(window).map_err(|e| e.to_string())?;
         let (adapter, device, queue) = gpu::open(&instance, Some(&surface))?;
 
@@ -75,7 +85,8 @@ impl Screen {
 
         // The four numbers of a `Shown`
         let picture = texture(&device, TextureFormat::Rgba32Uint, size, TextureUsages::COPY_DST);
-        let pipeline = pipeline(&device, config.format);
+        let pipelines = [("enlarge", ENLARGED), ("show", config.format)].map(|(name, format)| pipeline(&device, name, format));
+        let enlarged = texture(&device, ENLARGED, (1, 1), TextureUsages::RENDER_ATTACHMENT);
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter : FilterMode::Linear,
             min_filter : FilterMode::Linear,
@@ -91,21 +102,29 @@ impl Screen {
         let shared = Arc::new(Mutex::new(Large::default()));
         let painter = Painter::new(device.clone(), queue.clone(), shared.clone());
         let menu = Renderer::new(&device, config.format, RendererOptions::default());
-        let screen = Screen { surface, config, device, queue, pipeline, picture, large, sampler, settings, menu, shared };
-        screen.tell_scale();
+        let mut screen = Screen { surface, config, device, queue, pipelines, picture, enlarged, large, sampler, settings, menu, shared };
+        screen.follow_scale();
         Ok((screen, painter))
     }
 
-    /// The large pictures have at least as many pixels as the window.
-    fn tell_scale(&self) {
-        let scale = self.place().scale.ceil() as u32;
-        self.shared.lock().unwrap().scale = scale.clamp(1, LARGEST_SCALE);
+    /// The large pictures have at least as many pixels as the window, and the
+    /// enlarged one has the same, unless that would be too many.
+    fn follow_scale(&mut self) {
+        let scale = self.place().scale;
+        self.shared.lock().unwrap().scale = (scale.ceil() as u32).clamp(1, LARGEST_SCALE);
+        let size = self.size_at(scale.min(LARGEST_ENLARGED));
+        self.enlarged = texture(&self.device, ENLARGED, size, TextureUsages::RENDER_ATTACHMENT);
+    }
+
+    /// The size of the picture when it is `scale` times as large.
+    fn size_at(&self, scale : f32) -> (u32, u32) {
+        let size = |pixels : u32| ((pixels as f32 * scale).round() as u32).max(1);
+        (size(self.picture.width()), size(self.picture.height()))
     }
 
     /// Whether pixels are mixed or stay squares.
     pub fn set_soft(&self, soft : bool) {
         self.shared.lock().unwrap().soft = soft;
-        self.queue.write_buffer(&self.settings, 0, &(soft as u32).to_le_bytes());
     }
 
     /// The window has another size now. It is 0 while the window is minimized.
@@ -113,7 +132,7 @@ impl Screen {
         if width > 0 && height > 0 {
             (self.config.width, self.config.height) = (width, height);
             self.surface.configure(&self.device, &self.config);
-            self.tell_scale();
+            self.follow_scale();
         }
     }
 
@@ -160,29 +179,24 @@ impl Screen {
             Lost | Validation => return Err(hd_runtime::say!("ekran kartıyla bağlantı koptu", "the graphics card is gone")),
         };
         let view = target.texture.create_view(&Default::default());
-        let bindings = self.bindings();
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mixing = self.shared.lock().unwrap().mixing();
+        self.queue.write_buffer(&self.settings, 0, &mixing.to_le_bytes());
+        if mixing == 2 {
+            let enlarged = self.enlarged.create_view(&Default::default());
+            self.draw_picture(&mut begin(&mut encoder, &enlarged), 0);
+        }
         let size_in_pixels = [self.config.width, self.config.height];
         let menu = menu.map(|menu| (&menu.shapes, ScreenDescriptor { size_in_pixels, pixels_per_point : menu.pixels_per_point }));
         if let Some((shapes, size)) = &menu {
             // It only has commands of its own for shapes that we do not use
             self.menu.update_buffers(&self.device, &self.queue, &mut encoder, shapes, size);
         }
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            color_attachments : &[Some(RenderPassColorAttachment {
-                view : &view,
-                depth_slice : None,
-                resolve_target : None,
-                ops : Operations { load : LoadOp::Clear(Color::BLACK), store : StoreOp::Store },
-            })],
-            ..Default::default()
-        });
+        let mut pass = begin(&mut encoder, &view);
         let Place { left, top, scale } = self.place();
-        let size = |pixels : u32| pixels as f32 * scale;
-        pass.set_viewport(left, top, size(self.picture.width()), size(self.picture.height()), 0.0, 1.0);
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
-        pass.draw(0..4, 0..1);
+        let (width, height) = self.size_at(scale);
+        pass.set_viewport(left, top, width as f32, height as f32, 0.0, 1.0);
+        self.draw_picture(&mut pass, 1);
         // Ends the pass when it is dropped
         let mut pass = pass.forget_lifetime();
         if let Some((shapes, size)) = &menu {
@@ -194,20 +208,43 @@ impl Screen {
         Ok(())
     }
 
-    /// What the shader reads.
-    fn bindings(&self) -> BindGroup {
+    /// Uses pipeline number `n`. Only the second one reads what the first one
+    /// has drawn.
+    fn draw_picture(&self, pass : &mut RenderPass, n : usize) {
         let large = self.large.create_view(&TextureViewDescriptor { dimension : Some(TextureViewDimension::D2Array), ..Default::default() });
-        self.device.create_bind_group(&BindGroupDescriptor {
+        let [picture, enlarged] = [&self.picture, &self.enlarged].map(|texture| texture.create_view(&Default::default()));
+        let resources = [
+            BindingResource::TextureView(&picture),
+            BindingResource::TextureView(&large),
+            BindingResource::Sampler(&self.sampler),
+            self.settings.as_entire_binding(),
+            BindingResource::TextureView(&enlarged),
+        ];
+        let entries = resources.into_iter().zip(0..).map(|(resource, binding)| BindGroupEntry { binding, resource });
+        // Each has a place only for what it reads
+        let entries : Vec<_> = entries.filter(|entry| n == 1 || entry.binding < 3).collect();
+        let bindings = self.device.create_bind_group(&BindGroupDescriptor {
             label : None,
-            layout : &self.pipeline.get_bind_group_layout(0),
-            entries : &[
-                BindGroupEntry { binding : 0, resource : BindingResource::TextureView(&self.picture.create_view(&Default::default())) },
-                BindGroupEntry { binding : 1, resource : BindingResource::TextureView(&large) },
-                BindGroupEntry { binding : 2, resource : BindingResource::Sampler(&self.sampler) },
-                BindGroupEntry { binding : 3, resource : self.settings.as_entire_binding() },
-            ],
-        })
+            layout : &self.pipelines[n].get_bind_group_layout(0),
+            entries : &entries,
+        });
+        pass.set_pipeline(&self.pipelines[n]);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.draw(0..4, 0..1);
     }
+}
+
+/// Begins to draw into an empty picture.
+fn begin<'a>(encoder : &'a mut CommandEncoder, view : &TextureView) -> RenderPass<'a> {
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        color_attachments : &[Some(RenderPassColorAttachment {
+            view,
+            depth_slice : None,
+            resolve_target : None,
+            ops : Operations { load : LoadOp::Clear(Color::BLACK), store : StoreOp::Store },
+        })],
+        ..Default::default()
+    })
 }
 
 /// A picture that a shader can read.
@@ -224,8 +261,8 @@ fn texture(device : &Device, format : TextureFormat, size : (u32, u32), usage : 
     })
 }
 
-/// Draws one rectangle with `screen.wgsl`.
-fn pipeline(device : &Device, format : TextureFormat) -> RenderPipeline {
+/// Draws one rectangle with the function `name` of `screen.wgsl`.
+fn pipeline(device : &Device, name : &str, format : TextureFormat) -> RenderPipeline {
     let shader = gpu::shader(device, concat!(include_str!("edges.wgsl"), include_str!("screen.wgsl")));
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label : None,
@@ -236,7 +273,7 @@ fn pipeline(device : &Device, format : TextureFormat) -> RenderPipeline {
         multisample : Default::default(),
         fragment : Some(FragmentState {
             module : &shader,
-            entry_point : None,
+            entry_point : Some(name),
             compilation_options : Default::default(),
             targets : &[Some(format.into())],
         }),

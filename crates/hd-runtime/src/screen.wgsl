@@ -5,8 +5,11 @@
 @group(0) @binding(0) var picture : texture_2d<u32>;
 @group(0) @binding(1) var large : texture_2d_array<f32>;
 @group(0) @binding(2) var blend : sampler;
-// 1: the picture is enlarged with `between_pixels` of edges.wgsl
+// 0: every pixel stays a square, 1: the four nearest are mixed, 2: the picture
+// is enlarged with `between_pixels` of edges.wgsl
 @group(0) @binding(3) var<uniform> soft : u32;
+// The picture as `enlarge` left it
+@group(0) @binding(4) var enlarged : texture_2d<f32>;
 
 struct Corner {
     @builtin(position) place : vec4f,
@@ -56,13 +59,34 @@ fn is_large(pixel : vec2i) -> bool {
     return textureLoad(picture, clamp(pixel, vec2i(0), last), 0).z != 0;
 }
 
-fn smooth_color(at : vec2f) -> vec3f {
+// The same for the four pixels around a place, the first of which is `first`
+fn all_large(first : vec2i) -> bool {
+    return is_large(first) && is_large(first + vec2i(1, 0)) && is_large(first + vec2i(0, 1)) && is_large(first + 1);
+}
+
+// Draws the enlarged picture, which may be smaller than the window: this is
+// too much work for each pixel of a large monitor.
+@fragment
+fn enlarge(corner : Corner) -> @location(0) vec4f {
+    let at = corner.at * vec2f(textureDimensions(picture));
     let first = vec2i(floor(at - 0.5));
+    if all_large(first) {
+        // `show` only needs this next to the plain pixels
+        return vec4f(color_of(vec2i(floor(at)), at), 1);
+    }
+    let part = fract(at - 0.5);
+    let a = vec4f(color_of(first, at), 1);
+    let b = vec4f(color_of(first + vec2i(1, 0), at), 1);
+    let c = vec4f(color_of(first + vec2i(0, 1), at), 1);
+    let d = vec4f(color_of(first + 1, at), 1);
+    if !has_line(a, b, c, d) {
+        return plain_mix(a, b, c, d, part);
+    }
     var pixels : array<vec4f, 16>;
     for (var n = 0; n < 16; n++) {
         pixels[n] = vec4f(color_of(first - 1 + vec2i(n % 4, n / 4), at), 1);
     }
-    return between_pixels(&pixels, fract(at - 0.5)).rgb;
+    return between_pixels(&pixels, part);
 }
 
 // Every plain pixel of the picture stays a sharp square, unless `soft` is on.
@@ -70,15 +94,17 @@ fn smooth_color(at : vec2f) -> vec3f {
 // their colors are mixed: without that some squares would be wider than others
 // when the factor is not a whole number.
 @fragment
-fn color(corner : Corner) -> @location(0) vec4f {
+fn show(corner : Corner) -> @location(0) vec4f {
     let at = corner.at * vec2f(textureDimensions(picture));
     let border = round(at);
-    let second = clamp((at - border) / fwidth(at) + 0.5, vec2f(0), vec2f(1));
     let pixel = vec2i(border);
-    let large_only = is_large(pixel - 1) && is_large(pixel) && is_large(pixel - vec2i(1, 0)) && is_large(pixel - vec2i(0, 1));
-    if soft == 1 && !large_only {
-        return vec4f(smooth_color(at), 1);
+    let window_pixel = fwidth(at);
+    let mixed = soft != 0 && !all_large(pixel - 1);
+    if mixed && soft == 2 {
+        return textureSampleLevel(enlarged, blend, corner.at, 0);
     }
+    let width = select(window_pixel, vec2f(1), mixed);
+    let second = clamp((at - border) / width + 0.5, vec2f(0), vec2f(1));
     var color = vec3f(0);
     for (var n = 0; n < 4; n++) {
         let side = vec2i(n & 1, n >> 1);

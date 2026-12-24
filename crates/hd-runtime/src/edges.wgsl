@@ -14,6 +14,22 @@ const ACROSS = 1.25;
 const CLEAR = vec2f(0.3, 0.8);
 const LARGE = vec2f(0.06, 0.2);
 
+// Pixels that differ by less look like one area. The colors of the DS have
+// steps of 1/31.
+const SAME = 0.04;
+
+// Whether there can be a line between the four pixels around a place. If not,
+// the shaders spare themselves the other twelve, which are most of the work.
+fn has_line(a : vec4f, b : vec4f, c : vec4f, d : vec4f) -> bool {
+    let range = max(max(a, b), max(c, d)) - min(min(a, b), min(c, d));
+    return any(range > vec4f(SAME));
+}
+
+// The mix of the same four pixels, which are in rows.
+fn plain_mix(a : vec4f, b : vec4f, c : vec4f, d : vec4f, part : vec2f) -> vec4f {
+    return mix(mix(a, b, part.x), mix(c, d, part.x), part.y);
+}
+
 // The weight of a pixel by the square of its distance: like the kernel of
 // Lanczos for two pixels, but without a sine.
 fn lanczos(square : f32) -> f32 {
@@ -59,7 +75,7 @@ fn between_pixels(pixels : ptr<function, array<vec4f, 16>>, part : vec2f) -> vec
     let clear = strength / (changes.x + changes.y + 0.0001);
     let line = smoothstep(CLEAR.x, CLEAR.y, clear) * smoothstep(LARGE.x, LARGE.y, sqrt(changes.x + changes.y));
     let middle = array((*pixels)[5], (*pixels)[6], (*pixels)[9], (*pixels)[10]);
-    let plain = mix(mix(middle[0], middle[1], part.x), mix(middle[2], middle[3], part.x), part.y);
+    let plain = plain_mix(middle[0], middle[1], middle[2], middle[3], part);
     if line == 0 {
         return plain;
     }
