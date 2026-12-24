@@ -64,6 +64,12 @@ pub fn init(rom : &[u8]) -> Option<Header>{
     })
 }
 
+/// Tells games and their versions for different regions apart. GBATEK, "DS
+/// Cartridge Header", 00Ch.
+pub fn game_code(rom : &[u8]) -> Option<[u8; 4]>{
+    rom.get(0x0C..0x10)?.try_into().ok()
+}
+
 fn getter_u16(index : usize, from : &[u8]) -> Option<u16>{
     Some(u16::from_le_bytes([*from.get(index)?, *from.get(index+1)?]))
 }
@@ -234,6 +240,15 @@ mod tests {
         assert_eq!(header.fat_size, 0x48474645);
         assert_eq!(header.overlay_offset, 0x87654321);
         assert_eq!(header.overlay_size, 0x0D0C0B0A);
+    }
+
+    #[test]
+    fn game_code_is_after_the_title() {
+        let mut rom = *b"HOTEL DUSK\0\0AWIP01";
+        assert_eq!(game_code(&rom), Some(*b"AWIP"));
+        rom[0x0F] = b'E';
+        assert_eq!(game_code(&rom), Some(*b"AWIE"));
+        assert_eq!(game_code(&rom[..0x0F]), None);
     }
 
     #[test]

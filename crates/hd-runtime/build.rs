@@ -1,5 +1,6 @@
 //! Compiles the generated C code if it exists. It is derived from the ROM, so
-//! it is never in the repository; without it `has_generated` stays unset.
+//! it is never in the repository; without it `has_generated` stays unset. The
+//! same with the feature `package`: that program is given to others.
 
 use std::path::Path;
 
@@ -9,6 +10,9 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_generated)");
     println!("cargo::rerun-if-changed={}", list.display());
     println!("cargo::rerun-if-changed=include/hd_runtime.h");
+    if std::env::var_os("CARGO_FEATURE_PACKAGE").is_some() {
+        return;
+    }
     let Ok(names) = std::fs::read_to_string(&list) else {
         return;
     };

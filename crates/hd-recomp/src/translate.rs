@@ -16,6 +16,15 @@ const REPLACED: [(u32, &str); 2] = [(0x020C_42E0, "save_context"), (0x020C_432C,
 /// first and may change the arguments, then the function runs as usual.
 const WATCHED: [(u32, &str); 2] = [(0x020C_9900, "overlay_started"), (0x0203_0A1C, "camera_placed")];
 
+/// What `translate` did.
+pub struct Summary {
+    pub functions: usize,
+    /// Functions with something in them that cannot be translated yet.
+    pub missing: usize,
+    pub files: usize,
+    pub changed: usize,
+}
+
 /// Writes these files to `dir`:
 /// - `arm9_XXXX.c`: functions at 0xXXXX0000-0xXXXXFFFF that are always loaded
 /// - `ovNN.c`: functions of an overlay
@@ -23,7 +32,7 @@ const WATCHED: [(u32, &str); 2] = [(0x020C_9900, "overlay_started"), (0x0203_0A1
 /// - `files.txt`: names of the C files, for the build script of hd-runtime
 ///
 /// Unchanged files are left alone, so that they do not cause a rebuild.
-pub fn translate(modules: &[Module], entry: u32, dir: &Path) -> Result<(), String> {
+pub fn translate(modules: &[Module], entry: u32, dir: &Path) -> Result<Summary, String> {
     let all = find_functions(modules, entry);
     let known: BTreeSet<(usize, u32)> = all.iter().map(|f| (f.module, f.addr)).collect();
 
@@ -52,9 +61,7 @@ pub fn translate(modules: &[Module], entry: u32, dir: &Path) -> Result<(), Strin
         changed += 1;
     }
     let missing = all.iter().filter(|f| !f.problems.is_empty() && replacement(f.addr).is_none()).count();
-    println!("{} fonksiyon çevrildi, {missing} tanesi eksik komut yüzünden boş bırakıldı", all.len() - missing);
-    println!("{}: {} dosya, {changed} tanesi değişti", dir.display(), files.len());
-    Ok(())
+    Ok(Summary { functions: all.len() - missing, missing, files: files.len(), changed })
 }
 
 fn replacement(addr: u32) -> Option<&'static str> {

@@ -1,11 +1,4 @@
-mod disasm;
-mod emit;
-mod extract;
-mod function;
-mod modules;
-mod scan;
-mod translate;
-
+use hd_recomp::{code, disasm, extract, scan, translate};
 use hd_rom::{Header, Overlay};
 use std::ops::Range;
 use std::path::Path;
@@ -58,12 +51,16 @@ fn run(rom: &[u8], args: &[&str]) -> Result<(), String> {
             return extract::extract(rom, &header, &overlays, &files, Path::new("extracted"));
         }
         ["--translate"] => {
-            let modules = modules::load(rom, &header, &overlays, &files)?;
-            return translate::translate(&modules, header.entry_address, Path::new("generated"));
+            let (modules, entry) = code(rom)?;
+            let dir = Path::new("generated");
+            let done = translate::translate(&modules, entry, dir)?;
+            println!("{} fonksiyon çevrildi, {} tanesi eksik komut yüzünden boş bırakıldı", done.functions, done.missing);
+            println!("{}: {} dosya, {} tanesi değişti", dir.display(), done.files, done.changed);
+            return Ok(());
         }
         ["--scan"] => {
-            let modules = modules::load(rom, &header, &overlays, &files)?;
-            scan::report(&modules, &scan::find_functions(&modules, header.entry_address));
+            let (modules, entry) = code(rom)?;
+            scan::report(&modules, &scan::find_functions(&modules, entry));
             return Ok(());
         }
         ["--disasm", addr, rest @ ..] if rest.len() <= 2 => {

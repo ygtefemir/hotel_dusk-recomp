@@ -1,8 +1,13 @@
 //! Runs the game in a window, or without one for a number of frames.
 
+// Players do not want a console window next to the game
+#![cfg_attr(feature = "package", windows_subsystem = "windows")]
+
 mod controls;
 mod menu;
 mod pad;
+mod player;
+mod prepare;
 mod screen;
 mod speaker;
 mod wav;
@@ -10,59 +15,93 @@ mod window;
 
 use hd_runtime::gpu::Painter;
 use hd_runtime::video::Output;
-use hd_runtime::{Card, Cpu, Memory, Save, SoundOutput, call, report, settings};
-use std::path::Path;
+use hd_runtime::{Card, Cpu, Memory, Save, SoundOutput, call, library, report, settings};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Size of the ROM header in RAM. GBATEK, "DS Cartridge Header".
 const HEADER_SIZE : usize = 0x170;
 
+const USAGE : &str = "kullanım: hd-runtime <rom.nds> [kare sayısı [son karenin resmi.bmp]] [ses.wav]
+          hd-runtime --prepare <rom.nds>
+kare sayısı verilirse pencere açılmaz";
+
 fn main() -> ExitCode {
-    if cfg!(not(has_generated)) {
-        eprintln!("oyunun çevrilmiş kodu yok, önce: cargo run -p hd-recomp -- <rom.nds> --translate");
-        return ExitCode::FAILURE;
-    }
-    let mut args : Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    // A sound file can be the last argument with and without a window
-    let sound = args.pop_if(|last| last.ends_with(".wav"));
-    let frames = args.get(1).map(|text| text.parse::<u32>()).transpose();
-    let (Some(path), Ok(frames)) = (args.first().cloned(), frames) else {
-        eprintln!("kullanım: hd-runtime <rom.nds> [kare sayısı [son karenin resmi.bmp]] [ses.wav]");
-        eprintln!("kare sayısı verilirse pencere açılmaz");
-        return ExitCode::FAILURE;
-    };
-    let sound = match sound.map(|file| wav::save_sound(&file).map_err(|e| format!("{file} yazılamadı: {e}"))).transpose() {
-        Ok(sound) => sound,
+    let args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
-            return ExitCode::FAILURE;
+            show(&message);
+            ExitCode::FAILURE
         }
+    }
+}
+
+fn run(mut args : Vec<String>) -> Result<(), String> {
+    if let [command, rom] = &args[..] && command == "--prepare" {
+        return prepare_only(Path::new(rom));
+    }
+    // A sound file can be the last argument with and without a window
+    let sound = args.pop_if(|last| last.ends_with(".wav"));
+    let frames = args.get(1).map(|text| text.parse::<u32>()).transpose().map_err(|_| USAGE)?;
+    let path = match args.first() {
+        Some(path) => PathBuf::from(path),
+        None if PACKAGE => match player::choose_rom()? {
+            Some(path) => path,
+            None => return Ok(()),
+        },
+        None => return Err(USAGE.into()),
     };
-    let result = match frames {
+    let sound = sound.map(|file| wav::save_sound(&file).map_err(|e| format!("{file} yazılamadı: {e}"))).transpose()?;
+    match frames {
         None => {
             // A PC without speakers can still show the game
             let volume = speaker::Volume::default();
             let speaker = speaker::open(volume.clone()).inspect_err(|e| eprintln!("ses açılamadı, oyun sessiz: {e}")).ok();
             let (speaker, _stream) = speaker.unzip();
             let sound = both(speaker, sound);
-            let settings = Path::new(&path).with_extension("cfg");
-            window::run(settings, volume, move |output, painter| start(Path::new(&path), None, Some(output), Some(painter), sound))
+            let settings = beside(&path, "cfg")?;
+            window::run(settings, volume, move |output, painter| start(&path, None, Some(output), Some(painter), sound))
         }
         // The run stops when the last frame begins to be shown
         Some(frames) => {
             let picture = args.get(2).cloned().map(|file| window::save_picture(file, frames.saturating_sub(1)));
             // Without a window the processor draws, so that every PC gives
             // the same picture
-            start(Path::new(&path), Some(frames), picture, None, sound)
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
+            start(&path, Some(frames), picture, None, sound)
         }
     }
+}
+
+/// The program for players, see the feature in Cargo.toml.
+const PACKAGE : bool = cfg!(feature = "package");
+
+/// The file for the saved games or the settings that belong to a ROM: next to
+/// it, or for players in the folder of the program.
+fn beside(rom : &Path, end : &str) -> Result<PathBuf, String> {
+    let file = rom.with_extension(end);
+    if !PACKAGE {
+        return Ok(file);
+    }
+    Ok(player::folder()?.join(file.file_name().unwrap_or_default()))
+}
+
+/// Shows a message to players, who have no console window.
+fn show(message : &str) {
+    if PACKAGE {
+        player::show(message);
+    }
+}
+
+/// Gets the game ready without starting it, for programs that install games.
+/// The lines are those that RecompLauncher reads, see docs/DEVELOPERS.md there.
+fn prepare_only(path : &Path) -> Result<(), String> {
+    let code = prepare::read(path).and_then(|rom| prepare::code(&rom));
+    let code = code.inspect_err(|reason| println!("wrong-input game {reason}"))?;
+    prepare::library(code, &player::folder()?, |part, text| println!("progress {part} {text}"))?;
+    println!("progress 1 Hazır");
+    Ok(())
 }
 
 /// Gives the sound to the speakers and to the file, if they are there.
@@ -76,7 +115,7 @@ fn both(speaker : Option<SoundOutput>, file : Option<SoundOutput>) -> Option<Sou
     }
 }
 
-/// The saved games are in a file next to the ROM, with the same name.
+/// Runs the game. Its code is part of the program, or it is made now.
 fn start(
     path : &Path,
     frames : Option<u32>,
@@ -84,8 +123,11 @@ fn start(
     painter : Option<Painter>,
     sound : Option<SoundOutput>,
 ) -> Result<(), String> {
-    let rom = std::fs::read(path).map_err(|e| format!("{} okunamadı: {e}", path.display()))?;
-    boot(rom, Save::open(path.with_extension("sav"))?, frames, output, painter, sound)
+    let rom = prepare::read(path)?;
+    if cfg!(not(has_generated)) {
+        library::load(&prepare::library(prepare::code(&rom)?, &player::folder()?, |_, text| eprintln!("{text}"))?)?;
+    }
+    boot(rom, Save::open(beside(path, "sav")?)?, frames, output, painter, sound)
 }
 
 /// Fills memory the way the console does before it starts a game, then runs
@@ -122,7 +164,7 @@ fn boot(
     }
 
     let mut cpu = Cpu::default();
-    report::install();
+    report::install(show);
     call(header.entry_address, &mut cpu, &mut mem);
     Ok(())
 }

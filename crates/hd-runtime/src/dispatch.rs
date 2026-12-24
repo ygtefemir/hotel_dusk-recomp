@@ -2,13 +2,14 @@
 
 use crate::overlays::Overlays;
 use crate::{Cpu, Memory};
+use std::sync::OnceLock;
 
 /// Signature shared by all generated functions.
 pub type GeneratedFn = unsafe extern "C" fn(*mut Cpu, *mut Memory);
 
 /// One translated function. Must match `Function` in `include/hd_runtime.h`.
 #[repr(C)]
-struct Function {
+pub struct Function {
     /// -1 for code that is always loaded.
     overlay : i32,
     /// Odd for Thumb functions, like the target of `BX`.
@@ -16,9 +17,22 @@ struct Function {
     run : GeneratedFn,
 }
 
-/// Everything `hd-recomp --translate` produced, sorted by address.
-#[cfg(has_generated)]
+static LIBRARY : OnceLock<&[Function]> = OnceLock::new();
+
+/// Takes these functions, sorted by address, instead of the built-in ones.
+pub fn use_library(functions : &'static [Function]) {
+    // A second library would have the same functions
+    let _ = LIBRARY.set(functions);
+}
+
+/// Every translated function, sorted by address.
 fn functions() -> &'static [Function] {
+    LIBRARY.get().copied().unwrap_or_else(built_in)
+}
+
+/// What `hd-recomp --translate` produced before this program was built.
+#[cfg(has_generated)]
+fn built_in() -> &'static [Function] {
     // C only passes the Memory pointer back to Rust, so its layout is irrelevant
     #[allow(improper_ctypes)]
     unsafe extern "C" {
@@ -31,7 +45,7 @@ fn functions() -> &'static [Function] {
 }
 
 #[cfg(not(has_generated))]
-fn functions() -> &'static [Function] {
+fn built_in() -> &'static [Function] {
     &[]
 }
 

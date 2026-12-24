@@ -1,0 +1,31 @@
+Hotel Dusk: Room 215, PC sürümü (resmi değildir)
+
+Bu pakette oyun yok. Oynamak için kendi oyununun ROM'u gerekiyor:
+Avrupa sürümü, .nds dosyası, oyun kodu AWIP.
+
+BAŞLATMAK
+1. Zip'i bir klasöre aç. Program zip'in içinden çalışmaz.
+2. HotelDusk.exe'yi aç ve ROM'unu seç. İlk açılışta oyunun kodu senin
+   bilgisayarında çevrilir, bu birkaç saniye sürer.
+Program son seçtiğin ROM'u hatırlar. Başka bir ROM için dosyayı
+HotelDusk.exe'nin üstüne sürükle ya da data\rom.txt dosyasını sil.
+
+TUŞLAR
+Fare             kalem (sağ tuş ikinci parmak)
+Ok tuşları       yön tuşları
+X, Z, S, A       A, B, X, Y
+Q, W             L, R
+Enter, Shift     START, SELECT
+Boşluk           kapağı kapatıp açar
+M                mikrofona üfler
+F1               menü: tuşlar, gamepad, ses, görüntü
+F11              tam ekran
+
+DOSYALAR
+Kayıtlar ve ayarlar data klasöründe durur. Paketi güncellerken bu klasörü
+sakla. Program bir hatayla kapanırsa nedeni data\hata.log dosyasındadır.
+data klasöründeki game-....dll dosyası oyunun kodunu içerir, paylaşma.
+
+LİSANSLAR
+Kodu TinyCC derler (LGPL 2.1). Lisansı ve kaynak kodu licenses klasöründe,
+programın kullandığı diğer kütüphanelerin lisanslarıyla birlikte.

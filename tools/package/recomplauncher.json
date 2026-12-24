@@ -1,0 +1,25 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Hotel Dusk: Room 215",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Hotel Dusk: Room 215 (Europe, .nds)",
+      "role": "game",
+      "formats": [{ "type": "file", "extensions": ["nds"] }]
+    }
+  ],
+  "prepare": {
+    "program": ["HotelDusk.exe"],
+    "args": ["--prepare", "{input:game}"],
+    "label": "Translating the game"
+  },
+  "start": {
+    "program": ["HotelDusk.exe"],
+    "args": ["{input:game}"]
+  },
+  "saves": ["{data}/*.sav"],
+  "folders": { "logs": [{ "path": "{data}" }] },
+  "system": { "windows": { "version": "10" } }
+}

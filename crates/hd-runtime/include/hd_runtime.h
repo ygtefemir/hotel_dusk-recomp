@@ -14,57 +14,74 @@ typedef struct {
 
 typedef struct Memory Memory;
 
+/* The generated code is linked with the runtime, or with HD_LIBRARY it becomes
+ * a library that the program loads. A library cannot see the functions of the
+ * program: it has pointers with the same names, defined in hd_library.c, which
+ * the program fills in. */
+#ifndef HD_LIBRARY
+#define IMPORT(type, name, args) type name args;
+#elif !defined(HD_DEFINE)
+#define IMPORT(type, name, args) extern type (*name) args;
+#else
+#define IMPORT(type, name, args) __declspec(dllexport) type (*name) args;
+#endif
+
 /* Implemented in Rust. Addresses must be aligned to the access size. */
-uint32_t mem_read8(Memory *mem, uint32_t addr);
-uint32_t mem_read16(Memory *mem, uint32_t addr);
-uint32_t mem_read32(Memory *mem, uint32_t addr);
-void mem_write8(Memory *mem, uint32_t addr, uint32_t value);
-void mem_write16(Memory *mem, uint32_t addr, uint32_t value);
-void mem_write32(Memory *mem, uint32_t addr, uint32_t value);
+IMPORT(uint32_t, mem_read8, (Memory *mem, uint32_t addr))
+IMPORT(uint32_t, mem_read16, (Memory *mem, uint32_t addr))
+IMPORT(uint32_t, mem_read32, (Memory *mem, uint32_t addr))
+IMPORT(void, mem_write8, (Memory *mem, uint32_t addr, uint32_t value))
+IMPORT(void, mem_write16, (Memory *mem, uint32_t addr, uint32_t value))
+IMPORT(void, mem_write32, (Memory *mem, uint32_t addr, uint32_t value))
 
 /* Runs the function at a game address. LR must already be set. */
-void call_indirect(Cpu *cpu, Memory *mem, uint32_t addr);
+IMPORT(void, call_indirect, (Cpu *cpu, Memory *mem, uint32_t addr))
 
 /* Stops the program: a call did not return to the instruction after it. */
-void bad_return(uint32_t expected, uint32_t actual);
+IMPORT(void, bad_return, (uint32_t expected, uint32_t actual))
 
 /* Stops the program: a jump table has no case for the index. */
-void bad_jump(uint32_t addr);
+IMPORT(void, bad_jump, (uint32_t addr))
 
 /* Called when the budget is used up: lets time pass in the hardware. */
-void tick(Cpu *cpu, Memory *mem);
+IMPORT(void, tick, (Cpu *cpu, Memory *mem))
 
 /* Status registers; the 4 bits of `fields` select the bytes to write. */
-uint32_t read_psr(const Cpu *cpu, uint32_t spsr);
-void write_psr(Cpu *cpu, uint32_t spsr, uint32_t fields, uint32_t value);
+IMPORT(uint32_t, read_psr, (const Cpu *cpu, uint32_t spsr))
+IMPORT(void, write_psr, (Cpu *cpu, uint32_t spsr, uint32_t fields, uint32_t value))
 
 /* R13 or R14 of user mode, whatever the current mode is. */
-uint32_t *user_register(Cpu *cpu, uint32_t n);
+IMPORT(uint32_t *, user_register, (Cpu *cpu, uint32_t n))
 
 /* Take the place of the game functions that switch between threads. */
-void save_context(Cpu *cpu, Memory *mem);
-void load_context(Cpu *cpu, Memory *mem);
+IMPORT(void, save_context, (Cpu *cpu, Memory *mem))
+IMPORT(void, load_context, (Cpu *cpu, Memory *mem))
 
 /* Called when the game starts an overlay, so that its functions are found. */
-void overlay_started(const Cpu *cpu, Memory *mem);
+IMPORT(void, overlay_started, (const Cpu *cpu, Memory *mem))
 
 /* Called before the game places the camera of a 3D scene. */
-void camera_placed(Cpu *cpu, const Memory *mem);
+IMPORT(void, camera_placed, (Cpu *cpu, const Memory *mem))
 
 /* System control coprocessor. */
-uint32_t cp15_read(Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2);
-void cp15_write(Cpu *cpu, Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t value);
+IMPORT(uint32_t, cp15_read, (Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2))
+IMPORT(void, cp15_write, (Cpu *cpu, Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t value))
 
 /* SWI: runs a function of the BIOS. */
-void bios_call(Cpu *cpu, Memory *mem, uint32_t number);
+IMPORT(void, bios_call, (Cpu *cpu, Memory *mem, uint32_t number))
+
+/* Stops the program: the function needs something hd-recomp cannot translate. */
+IMPORT(void, untranslated, (uint32_t addr))
 
 /* The functions entered most recently, for error reports. */
 #define TRACE_SIZE 32
+#ifndef HD_LIBRARY
 extern uint32_t hd_trace[TRACE_SIZE];
-extern uint32_t hd_trace_count;
-
-/* Stops the program: the function needs something hd-recomp cannot translate. */
-void untranslated(uint32_t addr);
+extern uint32_t hd_trace_count[1];
+#elif !defined(HD_DEFINE)
+extern uint32_t *hd_trace;
+extern uint32_t *hd_trace_count;
+#endif
 
 /* A translated function. Must match the struct in src/dispatch.rs. */
 typedef struct {
@@ -90,7 +107,7 @@ static inline void spend(Cpu *cpu, Memory *mem, int32_t instructions) {
 
 /* First statement of every translated function. */
 static inline void enter(Cpu *cpu, Memory *mem, uint32_t addr) {
-    hd_trace[hd_trace_count++ % TRACE_SIZE] = addr;
+    hd_trace[(*hd_trace_count)++ % TRACE_SIZE] = addr;
     spend(cpu, mem, 8);
 }
 

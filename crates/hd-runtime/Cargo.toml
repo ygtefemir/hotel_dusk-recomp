@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# The program for players: without code of the game, which it makes from their
+# ROM, and without a console window
+package = []
+
 [dependencies]
+hd-recomp.workspace = true
 hd-rom.workspace = true
 # The standard library does not know the local time
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -19,6 +25,10 @@ egui-winit = { version = "0.38", default-features = false }
 egui-wgpu = { version = "0.38", default-features = false }
 # Speakers
 cpal = "0.18"
+# The translated code, if it is a library
+libloading = "0.8"
+# Asks for the ROM and shows errors
+rfd = "0.18"
 # Gamepads
 gilrs = "0.11"
 

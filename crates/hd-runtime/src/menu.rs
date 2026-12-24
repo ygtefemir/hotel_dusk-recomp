@@ -92,17 +92,28 @@ impl Menu {
     /// One picture of the menu. The player may change the settings or close
     /// the menu in it.
     pub fn draw(&mut self, window : &Window, settings : &mut Settings) -> Drawing {
-        let input = self.state.take_egui_input(window);
-        let context = self.state.egui_ctx().clone();
-        let output = context.run_ui(input, |ui| self.is_open &= self.page.show(ui, settings));
-        self.state.handle_platform_output(window, output.platform_output);
-        // Something still moves
-        if output.viewport_output.values().any(|view| view.repaint_delay.is_zero()) {
-            window.request_redraw();
-        }
-        let shapes = context.tessellate(output.shapes, output.pixels_per_point);
-        Drawing { shapes, textures : output.textures_delta, pixels_per_point : output.pixels_per_point }
+        let Menu { is_open, page, state } = self;
+        picture(state, window, |ui| *is_open &= page.show(ui, settings))
     }
+
+    /// Only this text, in the middle of the window.
+    pub fn note(&mut self, window : &Window, text : &str) -> Drawing {
+        picture(&mut self.state, window, |ui| _ = ui.centered_and_justified(|ui| ui.heading(text)))
+    }
+}
+
+/// Lets egui draw what `content` puts into the window.
+fn picture(state : &mut State, window : &Window, content : impl FnMut(&mut Ui)) -> Drawing {
+    let input = state.take_egui_input(window);
+    let context = state.egui_ctx().clone();
+    let output = context.run_ui(input, content);
+    state.handle_platform_output(window, output.platform_output);
+    // Something still moves
+    if output.viewport_output.values().any(|view| view.repaint_delay.is_zero()) {
+        window.request_redraw();
+    }
+    let shapes = context.tessellate(output.shapes, output.pixels_per_point);
+    Drawing { shapes, textures : output.textures_delta, pixels_per_point : output.pixels_per_point }
 }
 
 impl Page {

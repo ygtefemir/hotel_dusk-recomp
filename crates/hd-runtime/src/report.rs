@@ -7,9 +7,9 @@ const TRACE_SIZE : usize = 32;
 /// Ring buffer of the functions entered most recently. The generated code
 /// writes to it, see `enter` in `include/hd_runtime.h`.
 #[unsafe(no_mangle)]
-static hd_trace : [AtomicU32; TRACE_SIZE] = [const { AtomicU32::new(0) }; TRACE_SIZE];
+pub static hd_trace : [AtomicU32; TRACE_SIZE] = [const { AtomicU32::new(0) }; TRACE_SIZE];
 #[unsafe(no_mangle)]
-static hd_trace_count : AtomicU32 = AtomicU32::new(0);
+pub static hd_trace_count : AtomicU32 = AtomicU32::new(0);
 
 /// Recently entered functions, newest first.
 fn recent() -> impl Iterator<Item = u32> {
@@ -22,18 +22,20 @@ pub fn current_function() -> u32 {
     recent().next().unwrap_or(0)
 }
 
-/// Makes every panic print a short report and end the program. Panics cannot
-/// pass through the generated C code, so there is nothing to unwind to.
-pub fn install() {
-    std::panic::set_hook(Box::new(|info| {
+/// Makes every panic print a short report, give it to `show` and end the
+/// program. Panics cannot pass through the generated C code, so there is
+/// nothing to unwind to.
+pub fn install(show : fn(&str)) {
+    std::panic::set_hook(Box::new(move |info| {
         let message = info.payload_as_str().unwrap_or("bilinmeyen hata");
-        eprintln!("\nDURDU: {message}");
-        eprintln!("son girilen fonksiyonlar, en yenisi önce:");
+        let mut text = format!("DURDU: {message}\nson girilen fonksiyonlar, en yenisi önce:\n");
         let functions : Vec<u32> = recent().collect();
         for group in functions.chunk_by(|a, b| a == b) {
             let times = if group.len() > 1 { format!("  ({} kez)", group.len()) } else { String::new() };
-            eprintln!("  {:#010x}{times}", group[0]);
+            text += &format!("  {:#010x}{times}\n", group[0]);
         }
+        eprint!("\n{text}");
+        show(&text);
         std::process::exit(1);
     }));
 }

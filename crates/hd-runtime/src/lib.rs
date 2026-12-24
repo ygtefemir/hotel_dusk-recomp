@@ -9,6 +9,7 @@ mod dma;
 mod geometry;
 pub mod gpu;
 mod io;
+pub mod library;
 mod legible;
 mod math;
 mod memory;

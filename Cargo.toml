@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 hd-arm = { path = "crates/hd-arm" }
+hd-recomp = { path = "crates/hd-recomp" }
 hd-format = { path = "crates/hd-format" }
 hd-rom = { path = "crates/hd-rom" }
 

@@ -152,6 +152,7 @@ pub fn run(path : PathBuf, volume : Volume, game : impl FnOnce(Output, Painter) 
         pads : Vec::new(),
         stale : Vec::new(),
         result : Ok(()),
+        is_dark : true,
         ended : false,
     };
     events.run_app(&mut book).map_err(|e| e.to_string())?;
@@ -187,6 +188,8 @@ struct Book {
     /// they go up.
     stale : Vec<Pad>,
     result : Result<(), String>,
+    /// The game has not shown a picture yet. Its first start takes a while.
+    is_dark : bool,
     ended : bool,
 }
 
@@ -199,6 +202,7 @@ impl ApplicationHandler<Event> for Book {
                 let menu = Menu::new(&window);
                 self.open = Some((window, screen, menu));
                 self.game = self.start.take().map(|start| start(painter));
+                self.open.iter().for_each(|(window, ..)| window.request_redraw());
             }
             Err(error) => {
                 self.result = Err(format!("pencere açılamadı: {error}"));
@@ -242,7 +246,11 @@ impl ApplicationHandler<Event> for Book {
                 // Turning the pages takes a while; the game does not wait for it
                 let screens = self.shared.0.lock().unwrap().screens.take();
                 screens.iter().for_each(|screens| screen.load(&book(screens)));
-                let drawing = menu.is_open.then(|| menu.draw(window, &mut self.settings));
+                self.is_dark &= screens.is_none();
+                let drawing = match menu.is_open {
+                    true => Some(menu.draw(window, &mut self.settings)),
+                    false => self.is_dark.then(|| menu.note(window, "Oyun hazırlanıyor...")),
+                };
                 if let Err(error) = screen.show(drawing) {
                     self.result = Err(error);
                     events.exit();
