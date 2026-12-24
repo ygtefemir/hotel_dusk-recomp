@@ -1,21 +1,23 @@
-# Yol haritası
+# Roadmap
 
-Adımlar bitiş sırasına göre değil, her biri somut bir sonuçla tanımlanmış.
+Each step is defined by a concrete result, not by a date.
 
-- **M0 — Altyapı:** Workspace kurulur. Format kodu ortak bir crate'e taşınır, yama aracı da bu crate'i kullanır.
-- **M1 — ROM okuyucu:** Header, ARM9/ARM7 ikilileri, overlay tabloları ve FNT/FAT okunur. Overlay'ler listelenir. ARM9 ikilisinin sıkıştırılmış olup olmadığı kontrol edilir: birçok DS oyununda ARM9 BLZ ile sıkıştırılmış oluyor, bu oyun için henüz doğrulanmadı.
-- **M2 — Ghidra keşfi:** ARM9 ve overlay'ler doğru adreslere yüklenir. Giriş noktası, ana döngü, IRQ/VBlank işleyicisi ve metin açıcı bulunur. Tek bir yaprak fonksiyon elle çevrilir.
-- **M3 — Komut çözücü:** ARM ve Thumb komutları çözülür. Ghidra ya da objdump çıktısıyla karşılaştırarak test edilir.
-- **M4 — İlk dikey dilim:** Açıcı fonksiyon otomatik olarak çevrilir, CPU bağlamı ve bellek modeliyle çalıştırılır. Çıktısı Rust çözücünün çıktısıyla karşılaştırılır.
-- **M5 — Kontrol akışı:** BL/BLX hedefleri, ARM/Thumb geçişleri (interworking), literal pool'lar, koşullu çalıştırma, jump table'lar, indirect call ve vtable dispatch'i. Aynı adrese yüklenen overlay'ler ayrı ayrı derlenir.
-- **M6 — Runtime:** Bellek haritası, IO register'ları, kesmeler, BIOS SWI HLE, CP15/TCM, ARM7 tarafı.
-- **M7 — Çıktı:** İki ekranın 2D görüntüsü, gerekirse 3D. Dokunmatik ve tuş girişi. Sonra ses (SDAT) ve kayıt.
-- **M8 — Başlık ekranı:** Oyun kendi koduyla PC'de başlık ekranına gelir.
+**Status (2026-12-24):** the goal of M8 is reached, and the whole story can be played to the end. Still open from M0: the patch tool does not use the shared crate yet.
 
-## Kaynaklar
+- **M0 — Groundwork:** Set up the workspace. Move the format code to a shared crate, which the patch tool uses too.
+- **M1 — ROM reader:** Read the header, the ARM9/ARM7 binaries, the overlay tables and the FNT/FAT. List the overlays. Check whether the ARM9 binary is compressed. Result: it is, and so are overlays, with the format GBATEK calls *LZrev* (also known as BLZ).
+- **M2 — Exploring with Ghidra:** Load the ARM9 and the overlays at the right addresses. Find the entry point, the main loop, the IRQ/VBlank handler and the text decompressor. Translate a single leaf function by hand.
+- **M3 — Instruction decoder:** Decode the ARM and Thumb instructions. Test the decoder against the output of Ghidra or objdump.
+- **M4 — First vertical slice:** Translate the decompressor automatically and run it with the CPU context and the memory model. Compare its output with that of the Rust decoder.
+- **M5 — Control flow:** BL/BLX targets, switching between ARM and Thumb (interworking), literal pools, conditional execution, jump tables, indirect calls and vtable dispatch. Overlays that load at the same address are compiled separately.
+- **M6 — Runtime:** Memory map, IO registers, interrupts, BIOS SWI HLE, CP15/TCM, the ARM7 side.
+- **M7 — Output:** The 2D picture of the two screens, and 3D if needed. Touch and button input. Then sound (SDAT) and saving.
+- **M8 — Title screen:** The game reaches the title screen on the PC with its own code.
+
+## Sources
 - **GBATEK** (problemkaputt.de/gbatek.htm): *DS Memory Maps*, *DS Cartridge Header*, *DS Inter Process Communication (IPC)*, *DS Video*, *DS 3D Video*, *BIOS Functions*, *ARM CPU Reference*
-- **ARM Architecture Reference Manual** (ARM DDI 0100I): ARMv5TE, ARM ve Thumb komut kodlamaları, koşul kodları, interworking
+- **ARM Architecture Reference Manual** (ARM DDI 0100I): ARMv5TE, ARM and Thumb instruction encodings, condition codes, interworking
 - **ARM946E-S Technical Reference Manual:** CP15, TCM, cache
-- **melonDS kaynak kodu:** gerçek donanım davranışını görmek için
-- **N64Recomp:** statik recomp mimarisi
-- **ds-decomp (dsd):** overlay ve ROM yapısı araçları
+- **melonDS source code:** to see how the real hardware behaves
+- **N64Recomp:** architecture of a static recompiler
+- **ds-decomp (dsd):** tools for the structure of overlays and ROMs
