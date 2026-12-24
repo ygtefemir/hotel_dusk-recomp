@@ -12,6 +12,7 @@ use crate::screen::{Place, Screen};
 use crate::speaker::Volume;
 use gilrs::Button as Pad;
 use hd_runtime::gpu::Painter;
+use hd_runtime::puzzle::SkipButton;
 use hd_runtime::{language, say};
 use hd_runtime::video::{HEIGHT, Input, Output, Pen, Screens, Shown, WIDTH};
 use std::path::PathBuf;
@@ -130,8 +131,14 @@ impl Drop for End {
 
 /// Opens the window and runs `game` with the output for its pictures and the
 /// painter for its 3D scenes. Ends the program when the window is closed. The
-/// settings of the player are in the file `path`; the speakers follow `volume`.
-pub fn run(path : PathBuf, volume : Volume, game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+/// settings of the player are in the file `path`; the speakers follow `volume`,
+/// and the menu presses `skip`.
+pub fn run(
+    path : PathBuf,
+    volume : Volume,
+    skip : Arc<SkipButton>,
+    game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let events = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
     let shared = Link::new((Mutex::new(Shared { screens : None, input : Input::default(), paused : false }), Condvar::new()));
     let (proxy, end) = (events.create_proxy(), End(events.create_proxy()));
@@ -156,6 +163,7 @@ pub fn run(path : PathBuf, volume : Volume, game : impl FnOnce(Output, Painter) 
         settings,
         path,
         volume,
+        skip,
         start : Some(Box::new(start)),
         game : None,
         open : None,
@@ -185,6 +193,7 @@ struct Book {
     /// The file of the settings.
     path : PathBuf,
     volume : Volume,
+    skip : Arc<SkipButton>,
     /// Starts the game, as soon as the window is open.
     start : Option<Box<dyn FnOnce(Painter) -> Game>>,
     game : Option<Game>,
@@ -212,7 +221,7 @@ impl ApplicationHandler<Event> for Book {
         match open(events) {
             Ok((window, screen, painter)) => {
                 apply(&self.settings, &window, &screen, &self.volume);
-                let menu = Menu::new(&window);
+                let menu = Menu::new(&window, self.skip.clone());
                 self.open = Some((window, screen, menu));
                 self.game = self.start.take().map(|start| start(painter));
                 self.open.iter().for_each(|(window, ..)| window.request_redraw());

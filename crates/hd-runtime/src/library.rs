@@ -24,7 +24,7 @@ imports! {
     mem_read8 mem_read16 mem_read32 mem_write8 mem_write16 mem_write32
     call_indirect bad_return bad_jump untranslated tick
     read_psr write_psr user_register save_context load_context
-    overlay_started camera_placed cp15_read cp15_write bios_call
+    overlay_started camera_placed process_made puzzle_opened process_ran cp15_read cp15_write bios_call
 }
 
 /// Has to come before the first call into the game. The library stays loaded

@@ -12,9 +12,15 @@ use std::path::Path;
 /// which C code cannot do. The names are declared in hd_runtime.h.
 const REPLACED: [(u32, &str); 2] = [(0x020C_42E0, "save_context"), (0x020C_432C, "load_context")];
 
-/// Functions of the game that the runtime wants to know about: it is called
-/// first and may change the arguments, then the function runs as usual.
-const WATCHED: [(u32, &str); 2] = [(0x020C_9900, "overlay_started"), (0x0203_0A1C, "camera_placed")];
+/// Instructions of the game that the runtime wants to know about: it is called
+/// before them and may change the registers.
+const WATCHED: [(u32, &str); 5] = [
+    (0x020C_9900, "overlay_started"),
+    (0x0203_0A1C, "camera_placed"),
+    (0x0200_B444, "process_made"),
+    (0x0202_7D70, "puzzle_opened"),
+    (0x0200_CAE8, "process_ran"),
+];
 
 /// What `translate` did.
 pub struct Summary {
@@ -89,14 +95,8 @@ fn function(modules: &[Module], known: &BTreeSet<(usize, u32)>, found: &Found) -
         [only] if known.contains(&(only, target)) => Some(name(modules, only, target)),
         _ => None, // depends on the loaded overlay
     };
-    let Some((_, runtime)) = WATCHED.iter().find(|(watched, _)| *watched == found.addr) else {
-        return emit(&name_here, found.addr, &found.function, callee);
-    };
-    let inner = format!("{name_here}_inner");
-    Ok(format!(
-        "static {}\nvoid {name_here}(Cpu *cpu, Memory *mem) {{\n    {runtime}(cpu, mem);\n    {inner}(cpu, mem);\n}}\n",
-        emit(&inner, found.addr, &found.function, callee)?
-    ))
+    let watcher = |addr| WATCHED.iter().find(|(watched, _)| *watched == addr).map(|(_, name)| *name);
+    emit(&name_here, found.addr, &found.function, callee, watcher)
 }
 
 /// The table the runtime uses to find functions by address.

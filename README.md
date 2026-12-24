@@ -49,6 +49,8 @@ Keys, picture, sound and language can be changed in the menu.
 - **Closing the console.** Some puzzles want it closed for a moment: hold Space.
 - **Blowing.** Some want you to blow into the microphone: hold M. The game does
   not listen to the microphone of the PC.
+- **Stuck?** While a puzzle is open, the F1 menu has the button "Skip this
+  puzzle". The story goes on as if you had solved it.
 
 Saved games and settings are in the folder `data` next to the program.
 

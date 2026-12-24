@@ -30,6 +30,7 @@ left button too. Then move the mouse up. On a touchpad, hold V and then C
 instead. With a gamepad, hold L3 and then RT, and move the right stick.
 Closing the console: hold Space for a moment.
 Blowing: hold M. The game does not listen to the microphone of the PC.
+Stuck: while a puzzle is open, the F1 menu has the button "Skip this puzzle".
 
 FILES
 Saved games and settings are in the folder data. Keep it when you update. If

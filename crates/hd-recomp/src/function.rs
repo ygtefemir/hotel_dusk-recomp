@@ -326,7 +326,7 @@ mod tests {
             0xEAFF_FFFD, // b 0x1000
         ]);
         let found = discover(&code, BASE, BASE + 4).unwrap();
-        let c = emit("f", BASE + 4, &found, |_| None).unwrap();
+        let c = emit("f", BASE + 4, &found, |_| None, |_| None).unwrap();
         assert!(c.contains("enter(cpu, mem, 0x1004u);\n    goto L_00001004;\n"), "{c}");
     }
 
@@ -380,7 +380,7 @@ mod tests {
         let mut words = [0xE59F_3010, 0xE043_F102, 0xE0C0_10B2, 0xE0C0_10B2, 0xE12F_FF1E];
         let found = discover(&code(&words), BASE, BASE).unwrap();
         assert_eq!(loop_entries(&found, 0x1004), Some(vec![0x1008, 0x100C, 0x1010]));
-        let c = emit("f", BASE, &found, |_| None).unwrap();
+        let c = emit("f", BASE, &found, |_| None, |_| None).unwrap();
         assert!(c.contains("switch (cpu->r[3] - (cpu->r[2] << 2)) { case 0x1008u: goto L_00001008; "), "{c}");
         assert!(c.contains("case 0x1010u: goto L_00001010; default: bad_jump(0x1004u); }"), "{c}");
         words[0] = 0xE1A0_3004; // mov r3, r4
@@ -407,7 +407,7 @@ mod tests {
     /// and a `bx` with a new LR continues at that address.
     #[test]
     fn translates_register_jumps() {
-        let c = |words: &[u32]| emit("f", BASE, &trace(&code(words), BASE, BASE).function, |_| None);
+        let c = |words: &[u32]| emit("f", BASE, &trace(&code(words), BASE, BASE).function, |_| None, |_| None);
         let call = c(&[0xE12F_FF33, 0xE12F_FF1E]).unwrap(); // blx r3; bx lr
         assert!(call.contains("target = cpu->r[3]; cpu->r[14] = 0x1004u; call_indirect(cpu, mem, target); check_return(cpu, 0x1004u);"), "{call}");
         let jump = c(&[0xE12F_FF13]).unwrap(); // bx r3
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(thumb.into_keys().collect::<Vec<_>>(), [0x1000, 0x1002]);
 
         let caller = discover(&code, BASE, BASE + 4).unwrap();
-        let c = emit("f", BASE + 4, &caller, |target| (target == BASE + 1).then(|| "g".to_string())).unwrap();
+        let c = emit("f", BASE + 4, &caller, |target| (target == BASE + 1).then(|| "g".to_string()), |_| None).unwrap();
         assert!(c.contains("cpu->r[14] = 0x1008u; g(cpu, mem);"), "{c}");
     }
 
@@ -445,7 +445,7 @@ mod tests {
 
         // bkpt; bx lr
         let found = discover(&code(&[0xE120_0070, 0xE12F_FF1E]), BASE, BASE).unwrap();
-        let unsupported = emit("f", BASE, &found, |_| None).unwrap_err();
+        let unsupported = emit("f", BASE, &found, |_| None, |_| None).unwrap_err();
         assert!(unsupported.contains("0x00001000"), "{unsupported}");
     }
 }

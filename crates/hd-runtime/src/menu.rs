@@ -6,7 +6,10 @@ use crate::screen::Drawing;
 use egui::{Color32, Event, Frame, Grid, Id, Modal, Modifiers, PointerButton, Pos2, RichText, ScrollArea, Slider, Ui, ViewportId};
 use egui_winit::State;
 use gilrs::Button as Pad;
+use hd_runtime::puzzle::SkipButton;
 use hd_runtime::say;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use winit::dpi::PhysicalPosition;
 use winit::event::WindowEvent;
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -47,17 +50,21 @@ struct Page {
     error : Option<String>,
     /// The player wants to leave the game.
     quits : bool,
+    /// Skips the puzzle that is open.
+    skip : Arc<SkipButton>,
+    /// The player pressed that button and has to say whether they mean it.
+    asks : bool,
 }
 
 impl Menu {
-    pub fn new(window : &Window) -> Menu {
+    pub fn new(window : &Window, skip : Arc<SkipButton>) -> Menu {
         let state = State::new(egui::Context::default(), ViewportId::ROOT, window, None, None, None);
-        Menu { is_open : false, page : Page::default(), state }
+        Menu { is_open : false, page : Page { skip, ..Page::default() }, state }
     }
 
     pub fn set_open(&mut self, open : bool) {
         self.is_open = open;
-        self.page = Page { device : self.page.device, ..Page::default() };
+        self.page = Page { device : self.page.device, skip : self.page.skip.clone(), ..Page::default() };
     }
 
     pub fn quits(&self) -> bool {
@@ -206,6 +213,9 @@ impl Page {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.separator();
+            if self.skip.enabled.load(Relaxed) && self.skip_row(ui) {
+                return false;
+            }
             ui.horizontal(|ui| {
                 if ui.button(say!("Varsayılana dön", "Back to the defaults")).clicked() {
                     settings.reset();
@@ -223,6 +233,21 @@ impl Page {
         };
         let frame = Frame::popup(ui.style()).inner_margin(MARGIN);
         Modal::new(Id::unique("menu")).frame(frame).show(ui.ctx(), in_modal).inner
+    }
+
+    /// For players who cannot get on in a puzzle. True if they skip it.
+    fn skip_row(&mut self, ui : &mut Ui) -> bool {
+        ui.horizontal(|ui| {
+            if !self.asks {
+                self.asks = ui.button(say!("Bulmacayı atla", "Skip this puzzle")).clicked();
+                return false;
+            }
+            ui.label(say!("Bulmaca çözülmüş sayılacak. Atlansın mı?", "The puzzle will count as solved. Skip it?"));
+            let skips = ui.button(say!("Evet, atla", "Yes, skip it")).clicked();
+            self.asks = !ui.button(say!("Hayır", "No")).clicked();
+            self.skip.pressed.store(skips, Relaxed);
+            skips
+        }).inner
     }
 
     /// An action, its key and the button for another key.
@@ -325,6 +350,22 @@ mod tests {
         assert!(player.page.pad(Pad::East, &mut player.settings));
         assert_eq!((player.page.waiting, player.settings.pad(0), player.settings.pad(1)), (None, "B / Daire", "A / Çarpı"));
         assert_eq!(player.settings.key(0), Settings::default().key(0));
+    }
+
+    /// The button is only there during a puzzle, and asks before it does
+    /// something.
+    #[test]
+    fn skip_a_puzzle() {
+        let mut player = Player::default();
+        assert!(!player.look(vec![]).iter().any(|(text, _)| text == "Bulmacayı atla"));
+        let skip = player.page.skip.clone();
+        skip.enabled.store(true, Relaxed);
+        player.click("Bulmacayı atla", 0);
+        player.click("Hayır", 0);
+        player.click("Bulmacayı atla", 0);
+        assert!(!skip.pressed.load(Relaxed) && !player.closed);
+        player.click("Evet, atla", 0);
+        assert!(skip.pressed.load(Relaxed) && player.closed);
     }
 
     /// The other buttons do what they say.

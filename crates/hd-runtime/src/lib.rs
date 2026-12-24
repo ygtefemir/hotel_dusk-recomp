@@ -16,6 +16,7 @@ mod math;
 mod memory;
 pub mod origin;
 mod overlays;
+pub mod puzzle;
 mod raster;
 pub mod report;
 pub mod settings;

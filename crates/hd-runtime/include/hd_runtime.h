@@ -63,6 +63,12 @@ IMPORT(void, overlay_started, (const Cpu *cpu, Memory *mem))
 /* Called before the game places the camera of a 3D scene. */
 IMPORT(void, camera_placed, (Cpu *cpu, const Memory *mem))
 
+/* Called when the game makes a process, when a puzzle begins, and after the
+ * uppermost process did its work for a picture. */
+IMPORT(void, process_made, (const Cpu *cpu, Memory *mem))
+IMPORT(void, puzzle_opened, (const Cpu *cpu, Memory *mem))
+IMPORT(void, process_ran, (Cpu *cpu, Memory *mem))
+
 /* System control coprocessor. */
 IMPORT(uint32_t, cp15_read, (Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2))
 IMPORT(void, cp15_write, (Cpu *cpu, Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t value))

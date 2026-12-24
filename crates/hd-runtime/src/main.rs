@@ -14,10 +14,12 @@ mod wav;
 mod window;
 
 use hd_runtime::gpu::Painter;
+use hd_runtime::puzzle::SkipButton;
 use hd_runtime::video::Output;
 use hd_runtime::{Card, Cpu, Memory, Save, SoundOutput, call, language, library, report, say, settings};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// Size of the ROM header in RAM. GBATEK, "DS Cartridge Header".
 const HEADER_SIZE : usize = 0x170;
@@ -66,14 +68,15 @@ fn run(mut args : Vec<String>) -> Result<(), String> {
             let (speaker, _stream) = speaker.unzip();
             let sound = both(speaker, sound);
             let settings = settings_file(&path)?;
-            window::run(settings, volume, move |output, painter| start(&path, None, Some(output), Some(painter), sound))
+            let skip = Arc::<SkipButton>::default();
+            window::run(settings, volume, skip.clone(), move |output, painter| start(&path, None, Some(output), Some(painter), sound, skip))
         }
         // The run stops when the last frame begins to be shown
         Some(frames) => {
             let picture = args.get(2).cloned().map(|file| window::save_picture(file, frames.saturating_sub(1)));
             // Without a window the processor draws, so that every PC gives
             // the same picture
-            start(&path, Some(frames), picture, None, sound)
+            start(&path, Some(frames), picture, None, sound, Arc::default())
         }
     }
 }
@@ -131,12 +134,13 @@ fn start(
     output : Option<Output>,
     painter : Option<Painter>,
     sound : Option<SoundOutput>,
+    skip : Arc<SkipButton>,
 ) -> Result<(), String> {
     let rom = prepare::read_rom(path)?;
     if cfg!(not(has_generated)) {
         library::load(&prepare::library(prepare::code(&rom)?, &player::folder()?, |_, text| eprintln!("{text}"))?)?;
     }
-    boot(rom, Save::open(save_file(path)?)?, frames, output, painter, sound)
+    boot(rom, Save::open(save_file(path)?)?, frames, output, painter, sound, skip)
 }
 
 /// Fills memory the way the console does before it starts a game, then runs
@@ -148,6 +152,7 @@ fn boot(
     output : Option<Output>,
     painter : Option<Painter>,
     sound : Option<SoundOutput>,
+    skip : Arc<SkipButton>,
 ) -> Result<(), String> {
     let header = hd_rom::init(&rom).ok_or("dosya header için çok kısa")?;
     // Possibly compressed; the game unpacks itself
@@ -168,6 +173,7 @@ fn boot(
     mem.io.frame_limit = frames;
     mem.video.output = output;
     mem.video.painter = painter;
+    mem.puzzle.button = skip;
     if let Some(sound) = sound {
         mem.arm7.set_sound_output(sound);
     }

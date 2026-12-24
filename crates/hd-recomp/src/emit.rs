@@ -14,12 +14,14 @@ const SP: Reg = Reg(13);
 
 /// Emits `function`, which starts at `entry` (odd for Thumb), as a C function called `name`.
 /// `callee` gives the C name of the function at an address. If it has none,
-/// the function is looked up by address when the call is made.
+/// the function is looked up by address when the call is made. `watcher` gives
+/// the name of a runtime function to call before the instruction at an address.
 pub fn emit(
     name: &str,
     entry: u32,
     function: &Function,
     callee: impl Fn(u32) -> Option<String>,
+    watcher: impl Fn(u32) -> Option<&'static str>,
 ) -> Result<String, String> {
     let mut targets: BTreeSet<u32> = function
         .values()
@@ -44,6 +46,9 @@ pub fn emit(
             let _ = writeln!(out, "L_{addr:08x}:");
         }
         let body = body(function, addr, &instr.op, &callee).map_err(|e| format!("{addr:#010x}  {instr}: {e}"))?;
+        if let Some(runtime) = watcher(addr) {
+            let _ = writeln!(out, "    {runtime}(cpu, mem);");
+        }
         let _ = writeln!(out, "    /* {addr:08x}  {instr} */");
         let _ = match condition(instr.cond) {
             Some(cond) => writeln!(out, "    if ({cond}) {{ {body} }}"),

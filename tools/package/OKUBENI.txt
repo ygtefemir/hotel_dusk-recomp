@@ -30,6 +30,7 @@ fareyi yukarı it. Touchpad'de önce V'yi, sonra C'yi basılı tut. Gamepad'de �
 L3'ü, sonra RT'yi basılı tut ve sağ çubuğu it.
 Konsolu kapatmak: Boşluk'u kısa süre basılı tut.
 Üflemek: M'yi basılı tut. Oyun bilgisayarın mikrofonunu dinlemez.
+Takılırsan: bulmaca açıkken F1 menüsünde "Bulmacayı atla" düğmesi çıkar.
 
 DOSYALAR
 Kayıtlar ve ayarlar data klasöründe durur. Paketi güncellerken bu klasörü
