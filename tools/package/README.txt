@@ -20,6 +20,8 @@ L, R               Q, E                LB, RB
 START, SELECT      Enter, left Shift   Start, Select
 Close the lid      Space               LT
 Mic sound          M                   R3
+Fast forward       hold Tab            choose one in the menu
+Past dialogue      H                   choose one, or use the menu
 Menu               F1                  Start and Select together
 Full screen        F11 / Alt+Enter     in the menu
 
@@ -35,10 +37,17 @@ Closing the console: hold Space for a moment.
 Blowing: hold M. The game does not listen to the microphone of the PC.
 Stuck: while a puzzle is open, the F1 menu has the button "Skip this puzzle".
 
+PATCHES
+Put translations and other patches (.bps or .ips) into data\patches and start
+the game. They are used in the order of their names. Your ROM stays as it is.
+
 FILES
 Saved games and settings are in the folder data. Keep it when you update. If
 the program stops with an error, data\error.log says why. data\cache holds the
 translated code of the game: do not share it.
+data\backups has the last 20 copies of older saved games. To go back to one,
+close the game, copy the file into data and give it the name of the .sav file
+there.
 
 LICENSES
 TinyCC compiles the code (LGPL 2.1). Its license and source code are in the

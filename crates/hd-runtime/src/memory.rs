@@ -2,6 +2,7 @@ use crate::arm7::Arm7;
 use crate::dma::{self, Position};
 use crate::io::{Io, VRAMCNT, VRAMCNT_END};
 use crate::overlays::Overlays;
+use crate::dialogue::Log;
 use crate::puzzle::Puzzle;
 use crate::threads::Threads;
 use crate::video::Video;
@@ -42,6 +43,7 @@ pub struct Memory {
     /// The overlays whose code is in memory right now.
     pub overlays : Overlays,
     pub puzzle : Puzzle,
+    pub dialogue : Log,
 }
 
 impl Default for Memory {
@@ -64,6 +66,7 @@ impl Default for Memory {
             threads : Arc::default(),
             overlays : Overlays::new(),
             puzzle : Puzzle::default(),
+            dialogue : Log::default(),
         }
     }
 }

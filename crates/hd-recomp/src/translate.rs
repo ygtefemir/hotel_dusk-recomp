@@ -14,12 +14,13 @@ const REPLACED: [(u32, &str); 2] = [(0x020C_42E0, "save_context"), (0x020C_432C,
 
 /// Instructions of the game that the runtime wants to know about: it is called
 /// before them and may change the registers.
-const WATCHED: [(u32, &str); 5] = [
+const WATCHED: [(u32, &str); 6] = [
     (0x020C_9900, "overlay_started"),
     (0x0203_0A1C, "camera_placed"),
     (0x0200_B444, "process_made"),
     (0x0202_7D70, "puzzle_opened"),
     (0x0200_CAE8, "process_ran"),
+    (0x0204_3DD8, "box_filled"),
 ];
 
 /// What `translate` did.

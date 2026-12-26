@@ -6,6 +6,7 @@
 mod controls;
 mod menu;
 mod pad;
+mod patch;
 mod player;
 mod prepare;
 mod screen;
@@ -13,6 +14,7 @@ mod speaker;
 mod wav;
 mod window;
 
+use hd_runtime::dialogue::Log;
 use hd_runtime::gpu::Painter;
 use hd_runtime::puzzle::SkipButton;
 use hd_runtime::video::Output;
@@ -63,20 +65,21 @@ fn run(mut args : Vec<String>) -> Result<(), String> {
     match frames {
         None => {
             // A PC without speakers can still show the game
-            let volume = speaker::Volume::default();
-            let speaker = speaker::open(volume.clone()).inspect_err(|e| eprintln!("{}", say!("ses açılamadı, oyun sessiz: {e}", "no sound: {e}"))).ok();
+            let control = Arc::<speaker::Control>::default();
+            let speaker = speaker::open(control.clone()).inspect_err(|e| eprintln!("{}", say!("ses açılamadı, oyun sessiz: {e}", "no sound: {e}"))).ok();
             let (speaker, _stream) = speaker.unzip();
             let sound = both(speaker, sound);
             let settings = settings_file(&path)?;
-            let skip = Arc::<SkipButton>::default();
-            window::run(settings, volume, skip.clone(), move |output, painter| start(&path, None, Some(output), Some(painter), sound, skip))
+            let (skip, log) = (Arc::<SkipButton>::default(), Log::default());
+            let shared = (skip.clone(), log.clone());
+            window::run(settings, control, skip, log, move |output, painter| start(&path, None, Some(output), Some(painter), sound, shared))
         }
         // The run stops when the last frame begins to be shown
         Some(frames) => {
             let picture = args.get(2).cloned().map(|file| window::save_picture(file, frames.saturating_sub(1)));
             // Without a window the processor draws, so that every PC gives
             // the same picture
-            start(&path, Some(frames), picture, None, sound, Arc::default())
+            start(&path, Some(frames), picture, None, sound, Default::default())
         }
     }
 }
@@ -100,6 +103,23 @@ fn save_file(rom : &Path) -> Result<PathBuf, String> {
     Ok(player::folder()?.join(file.file_name().unwrap_or_default()))
 }
 
+/// The folder of the patches: next to the ROM, or for players in the folder of
+/// the program, where it is made so that they find it.
+fn patch_folder(rom : &Path) -> Result<PathBuf, String> {
+    if !PACKAGE {
+        return Ok(rom.with_file_name("patches"));
+    }
+    let folder = player::folder()?.join("patches");
+    // Without it the game still runs
+    let _ = std::fs::create_dir_all(&folder);
+    Ok(folder)
+}
+
+/// The ROM with the patches of the player.
+fn patched_rom(path : &Path) -> Result<Vec<u8>, String> {
+    patch::apply_all(prepare::read_rom(path)?, &patch_folder(path)?)
+}
+
 /// Shows a message to players, who have no console window.
 fn show(message : &str) {
     if PACKAGE {
@@ -110,7 +130,7 @@ fn show(message : &str) {
 /// Gets the game ready without starting it, for programs that install games.
 /// The lines are those that RecompLauncher reads, see docs/DEVELOPERS.md there.
 fn prepare_only(path : &Path) -> Result<(), String> {
-    let code = prepare::read_rom(path).and_then(|rom| prepare::code(&rom));
+    let code = patched_rom(path).and_then(|rom| prepare::code(&rom));
     let code = code.inspect_err(|reason| println!("wrong-input game {reason}"))?;
     prepare::library(code, &player::folder()?, |part, text| println!("progress {part} {text}"))?;
     Ok(())
@@ -134,13 +154,15 @@ fn start(
     output : Option<Output>,
     painter : Option<Painter>,
     sound : Option<SoundOutput>,
-    skip : Arc<SkipButton>,
+    shared : (Arc<SkipButton>, Log),
 ) -> Result<(), String> {
-    let rom = prepare::read_rom(path)?;
+    let rom = patched_rom(path)?;
     if cfg!(not(has_generated)) {
         library::load(&prepare::library(prepare::code(&rom)?, &player::folder()?, |_, text| eprintln!("{text}"))?)?;
     }
-    boot(rom, Save::open(save_file(path)?)?, frames, output, painter, sound, skip)
+    let save = save_file(path)?;
+    let copies = save.with_file_name("backups");
+    boot(rom, Save::open(save)?.with_copies(copies), frames, output, painter, sound, shared)
 }
 
 /// Fills memory the way the console does before it starts a game, then runs
@@ -152,7 +174,7 @@ fn boot(
     output : Option<Output>,
     painter : Option<Painter>,
     sound : Option<SoundOutput>,
-    skip : Arc<SkipButton>,
+    (skip, log) : (Arc<SkipButton>, Log),
 ) -> Result<(), String> {
     let header = hd_rom::init(&rom).ok_or("dosya header için çok kısa")?;
     // Possibly compressed; the game unpacks itself
@@ -174,6 +196,7 @@ fn boot(
     mem.video.output = output;
     mem.video.painter = painter;
     mem.puzzle.button = skip;
+    mem.dialogue = log;
     if let Some(sound) = sound {
         mem.arm7.set_sound_output(sound);
     }

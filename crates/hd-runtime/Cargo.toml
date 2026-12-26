@@ -33,6 +33,8 @@ rfd = "0.18"
 gilrs = "0.11"
 # ROMs are often kept in a zip
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Sums that tell whether a patch fits the ROM
+crc32fast = "1"
 # The language of the player
 sys-locale = "0.3"
 

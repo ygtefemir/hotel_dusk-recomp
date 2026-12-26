@@ -14,3 +14,8 @@
 /extracted/
 /generated/
 *.bin
+
+# Patches of the player
+/patches/
+*.bps
+*.ips

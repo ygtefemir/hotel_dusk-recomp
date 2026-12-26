@@ -3,13 +3,15 @@
 
 use crate::controls::{self, ACTIONS, Key, Settings};
 use crate::screen::Drawing;
-use egui::{Color32, Event, Frame, Grid, Id, Modal, Modifiers, PointerButton, Pos2, RichText, ScrollArea, Slider, Ui, ViewportId};
+use egui::{Align2, Area, Color32, Event, Frame, Grid, Id, Modal, Modifiers, PointerButton, Pos2, RichText, ScrollArea, Slider, Ui, ViewportId, vec2};
 use egui_winit::State;
 use gilrs::Button as Pad;
+use hd_runtime::dialogue::Log;
 use hd_runtime::puzzle::SkipButton;
 use hd_runtime::say;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 use winit::dpi::PhysicalPosition;
 use winit::event::WindowEvent;
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -22,11 +24,29 @@ const SPACING : [f32; 2] = [16.0, 8.0];
 /// Wide enough for the longest text, so that nothing moves when a key changes.
 const COLUMN : f32 = 96.0;
 
+/// How wide the list of what was said is, and how large its letters are.
+const LOG_WIDTH : f32 = 640.0;
+const LOG_LETTERS : f32 = 18.0;
+
+/// Of the people in that list.
+const NAME_COLOR : Color32 = Color32::from_rgb(255, 173, 115);
+
 /// Around the menu.
 const MARGIN : i8 = 16;
 
+/// So long the game begins with a hint about the menu, and so long the hint takes
+/// to disappear after that.
+const HINT_TIME : Duration = Duration::from_secs(10);
+const HINT_FADE : Duration = Duration::from_secs(2);
+/// How well it can be seen, from 0 to 1.
+const HINT_OPACITY : f32 = 0.8;
+
 pub struct Menu {
     pub is_open : bool,
+    /// When the hint appeared.
+    hint_start : Option<Instant>,
+    /// The player has found the menu and needs no hint.
+    is_known : bool,
     page : Page,
     /// Translates the events of the window for egui.
     state : State,
@@ -43,6 +63,9 @@ enum Device {
 /// What the menu shows besides the settings.
 #[derive(Default)]
 struct Page {
+    /// What was said, and whether that is shown instead of the settings.
+    log : Log,
+    shows_log : bool,
     device : Device,
     /// The action that gets the next key or button.
     waiting : Option<usize>,
@@ -57,14 +80,31 @@ struct Page {
 }
 
 impl Menu {
-    pub fn new(window : &Window, skip : Arc<SkipButton>) -> Menu {
+    pub fn new(window : &Window, skip : Arc<SkipButton>, log : Log) -> Menu {
         let state = State::new(egui::Context::default(), ViewportId::ROOT, window, None, None, None);
-        Menu { is_open : false, page : Page { skip, ..Page::default() }, state }
+        Menu { is_open : false, hint_start : None, is_known : false, page : Page { skip, log, ..Page::default() }, state }
     }
 
     pub fn set_open(&mut self, open : bool) {
         self.is_open = open;
-        self.page = Page { device : self.page.device, skip : self.page.skip.clone(), ..Page::default() };
+        self.is_known = true;
+        self.page = Page { device : self.page.device, skip : self.page.skip.clone(), log : self.page.log.clone(), ..Page::default() };
+    }
+
+    /// Opens the list of what was said, or closes it. While the settings are
+    /// open nothing happens.
+    pub fn toggle_log(&mut self) {
+        if !self.is_open || self.page.shows_log {
+            let was_known = self.is_known;
+            self.set_open(!self.is_open);
+            self.page.shows_log = self.is_open;
+            self.is_known = was_known;
+        }
+    }
+
+    /// The next key is for the menu, whatever it does otherwise.
+    pub fn takes_key(&self) -> bool {
+        self.is_open && self.page.waiting.is_some()
     }
 
     pub fn quits(&self) -> bool {
@@ -117,14 +157,42 @@ impl Menu {
     /// One picture of the menu. The player may change the settings or close
     /// the menu in it.
     pub fn draw(&mut self, window : &Window, settings : &mut Settings) -> Drawing {
-        let Menu { is_open, page, state } = self;
+        let Menu { is_open, page, state, .. } = self;
         picture(state, window, |ui| *is_open &= page.show(ui, settings))
+    }
+
+    /// Says how the menu opens, but only at the start of the game and until the
+    /// player opens it.
+    pub fn hint(&mut self, window : &Window) -> Option<Drawing> {
+        let start = *self.hint_start.get_or_insert_with(Instant::now);
+        let opacity = hint_opacity(start.elapsed()).filter(|_| !self.is_known)?;
+        Some(picture(&mut self.state, window, |ui| show_hint(ui, opacity)))
     }
 
     /// Only this text, in the middle of the window.
     pub fn note(&mut self, window : &Window, text : &str) -> Drawing {
         picture(&mut self.state, window, |ui| _ = ui.centered_and_justified(|ui| ui.heading(text)))
     }
+}
+
+/// How well the hint can be seen after this time; None when it is over.
+fn hint_opacity(time : Duration) -> Option<f32> {
+    let left = (HINT_TIME + HINT_FADE).checked_sub(time)?;
+    Some((left.as_secs_f32() / HINT_FADE.as_secs_f32()).min(1.0) * HINT_OPACITY)
+}
+
+/// At the bottom between the pages, where it hides nothing if the gap is wide.
+fn show_hint(ui : &Ui, opacity : f32) {
+    let place = Area::new(Id::unique("hint")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -f32::from(MARGIN))).interactable(false);
+    place.show(ui.ctx(), |ui| {
+        ui.set_opacity(opacity);
+        Frame::popup(ui.style()).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(say!("F1: menü", "F1: menu")).size(26.0).strong());
+                ui.label(RichText::new("Gamepad: Start + Select").size(15.0));
+            });
+        });
+    });
 }
 
 /// Lets egui draw what `content` puts into the window.
@@ -162,6 +230,9 @@ impl Page {
 
     /// False if the player closes the menu.
     fn show(&mut self, ui : &mut Ui, settings : &mut Settings) -> bool {
+        if self.shows_log {
+            return self.show_log(ui);
+        }
         let content = |ui : &mut Ui| {
             ui.heading(say!("Kontroller", "Controls"));
             ui.horizontal(|ui| {
@@ -224,6 +295,7 @@ impl Page {
                 return false;
             }
             ui.horizontal(|ui| {
+                self.shows_log = ui.button(say!("Konuşma geçmişi", "Past dialogue")).clicked();
                 if ui.button(say!("Varsayılana dön", "Back to the defaults")).clicked() {
                     settings.reset();
                     self.waiting = None;
@@ -240,6 +312,37 @@ impl Page {
         };
         let frame = Frame::popup(ui.style()).inner_margin(MARGIN);
         Modal::new(Id::unique("menu")).frame(frame).show(ui.ctx(), in_modal).inner
+    }
+
+    /// What was said, with the newest at the bottom, where the list begins. False
+    /// if the player closes it.
+    fn show_log(&self, ui : &mut Ui) -> bool {
+        let room = ui.ctx().content_rect().size();
+        let content = |ui : &mut Ui| {
+            ui.set_width(LOG_WIDTH.min(room.x * 0.9));
+            ui.heading(say!("Konuşma geçmişi", "Past dialogue"));
+            ui.separator();
+            let log = self.log.lock().unwrap();
+            if log.is_empty() {
+                ui.weak(say!("Henüz kimse konuşmadı.", "Nobody has said anything yet."));
+            }
+            // The rest is for the heading and the button
+            let list = ScrollArea::vertical().max_height(room.y * 0.9 - 130.0).auto_shrink([false, true]).stick_to_bottom(true);
+            list.show(ui, |ui| {
+                for saying in log.iter() {
+                    let text = RichText::new(&saying.text).size(LOG_LETTERS).color(ui.visuals().strong_text_color());
+                    if let Some(name) = saying.speaker {
+                        ui.label(RichText::new(name).color(NAME_COLOR));
+                    }
+                    ui.label(if saying.thought || saying.speaker.is_none() { text.italics() } else { text });
+                    ui.add_space(SPACING[1]);
+                }
+            });
+            ui.separator();
+            !ui.button(say!("Kapat", "Close")).clicked()
+        };
+        let frame = Frame::popup(ui.style()).inner_margin(MARGIN);
+        Modal::new(Id::unique("log")).frame(frame).show(ui.ctx(), content).inner
     }
 
     /// For players who cannot get on in a puzzle. True if they skip it.
@@ -319,13 +422,20 @@ mod tests {
         }
     }
 
+    /// The hint stays, fades and is gone.
+    #[test]
+    fn hint_disappears() {
+        let after = |seconds| hint_opacity(Duration::from_secs(seconds));
+        assert_eq!([0, 10, 11, 13].map(after), [Some(HINT_OPACITY), Some(HINT_OPACITY), Some(HINT_OPACITY / 2.0), None]);
+    }
+
     /// Each button changes the key of the action next to it, and Escape
     /// changes nothing.
     #[test]
     fn change_keys() {
         let mut player = Player::default();
         // The buttons are found line by line
-        for (n, action) in [(0, 0), (1, 8), (15, 15)] {
+        for (n, action) in [(0, 0), (1, 9), (17, 17)] {
             player.click("değiştir", n);
             assert_eq!(player.page.waiting, Some(action));
             assert!(player.page.key(KeyCode::Escape, None, &mut player.settings));
@@ -373,6 +483,24 @@ mod tests {
         assert!(!skip.pressed.load(Relaxed) && !player.closed);
         player.click("Evet, atla", 0);
         assert!(skip.pressed.load(Relaxed) && player.closed);
+    }
+
+    /// The button shows what was said, with the names, instead of the settings.
+    #[test]
+    fn past_dialogue() {
+        let mut player = Player::default();
+        let has = |player : &mut Player, text : &str| {
+            // As in `click`: a list that is new is only measured at first
+            (0..3).for_each(|_| _ = player.look(vec![]));
+            player.look(vec![]).iter().any(|(found, _)| found == text)
+        };
+        player.click("Konuşma geçmişi", 1);
+        assert!(has(&mut player, "Henüz kimse konuşmadı.") && !has(&mut player, "Kontroller"));
+        let saying = |speaker, text : &str| hd_runtime::dialogue::Saying { speaker, thought : false, text : text.into() };
+        player.page.log.lock().unwrap().extend([saying(None, "December, 1979"), saying(Some("Louis"), "Hey, man.")]);
+        assert!(["December, 1979", "Louis", "Hey, man."].iter().all(|text| has(&mut player, text)));
+        player.click("Kapat", 0);
+        assert!(player.closed);
     }
 
     /// The other buttons do what they say.

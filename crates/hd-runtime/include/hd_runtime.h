@@ -69,6 +69,9 @@ IMPORT(void, process_made, (const Cpu *cpu, Memory *mem))
 IMPORT(void, puzzle_opened, (const Cpu *cpu, Memory *mem))
 IMPORT(void, process_ran, (Cpu *cpu, Memory *mem))
 
+/* Called before the game fills a box with text. */
+IMPORT(void, box_filled, (const Cpu *cpu, Memory *mem))
+
 /* System control coprocessor. */
 IMPORT(uint32_t, cp15_read, (Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2))
 IMPORT(void, cp15_write, (Cpu *cpu, Memory *mem, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t value))

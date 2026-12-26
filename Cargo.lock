@@ -914,6 +914,7 @@ dependencies = [
  "cc",
  "chrono",
  "cpal",
+ "crc32fast",
  "egui",
  "egui-wgpu",
  "egui-winit",

@@ -20,6 +20,8 @@ L, R               Q, E                LB, RB
 START, SELECT      Enter, sol Shift    Start, Select
 Kapağı kapatmak    Boşluk              LT
 Mikrofon sesi      M                   R3
+Hızlandırma        Tab (basılı tut)    menüden seçilir
+Konuşma geçmişi    H                   menüden seçilir ya da açılır
 Menü               F1                  Start ve Select birlikte
 Tam ekran          F11 / Alt+Enter     menüden
 
@@ -35,10 +37,17 @@ Konsolu kapatmak: Boşluk'u kısa süre basılı tut.
 Üflemek: M'yi basılı tut. Oyun bilgisayarın mikrofonunu dinlemez.
 Takılırsan: bulmaca açıkken F1 menüsünde "Bulmacayı atla" düğmesi çıkar.
 
+YAMALAR
+Çevirileri ve başka yamaları (.bps ya da .ips) data\patches klasörüne koy ve
+oyunu başlat. Adlarının sırasıyla uygulanırlar. ROM dosyan değişmez.
+
 DOSYALAR
 Kayıtlar ve ayarlar data klasöründe durur. Paketi güncellerken bu klasörü
 sakla. Program bir hatayla kapanırsa nedeni data\error.log dosyasındadır.
 data\cache klasöründe oyunun çevrilmiş kodu var, onu paylaşma.
+data\backups klasöründe eski kayıtların son 20 kopyası durur. Birine dönmek
+için oyunu kapat, kopyayı data klasörüne al ve oradaki .sav dosyasının adını
+ver.
 
 LİSANSLAR
 Kodu TinyCC derler (LGPL 2.1). Lisansı ve kaynak kodu licenses klasöründe,

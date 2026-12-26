@@ -20,37 +20,44 @@ pub enum Action {
     Press,
     /// Presses a second finger down that stays there.
     Pin,
+    /// The game runs faster while the key is held.
+    Fast,
+    /// Opens the list of what was said. Does nothing in the game.
+    Log,
 }
 
-pub const ACTIONS : usize = 16;
+pub const ACTIONS : usize = 18;
 
 /// The actions with their names in the file and in the Turkish menu, and the key and
 /// the button of a gamepad they have at first. On an Xbox gamepad A, B, X and Y
 /// are printed on the same buttons. Bits: GBATEK, "GBA Keypad Input"; X and Y come after those.
 /// A button for a direction is the one that points there while the console is
-/// held like a book, so the key "up" presses "right".
-const LIST : [(&str, &str, Action, KeyCode, Pad); ACTIONS] = [
-    ("A", "A", Action::Button(1 << 0), KeyCode::KeyF, Pad::South),
-    ("B", "B", Action::Button(1 << 1), KeyCode::KeyZ, Pad::East),
-    ("X", "X", Action::Button(1 << 10), KeyCode::KeyX, Pad::West),
-    ("Y", "Y", Action::Button(1 << 11), KeyCode::KeyY, Pad::North),
-    ("L", "L", Action::Button(1 << 9), KeyCode::KeyQ, Pad::LeftTrigger),
-    ("R", "R", Action::Button(1 << 8), KeyCode::KeyE, Pad::RightTrigger),
-    ("START", "START", Action::Button(1 << 3), KeyCode::Enter, Pad::Start),
-    ("SELECT", "SELECT", Action::Button(1 << 2), KeyCode::ShiftLeft, Pad::Select),
-    ("UP", "Yukarı", Action::Button(1 << 4), KeyCode::ArrowUp, Pad::DPadUp),
-    ("DOWN", "Aşağı", Action::Button(1 << 5), KeyCode::ArrowDown, Pad::DPadDown),
-    ("LEFT", "Sol", Action::Button(1 << 6), KeyCode::ArrowLeft, Pad::DPadLeft),
-    ("RIGHT", "Sağ", Action::Button(1 << 7), KeyCode::ArrowRight, Pad::DPadRight),
-    ("LID", "Kapağı kapat", Action::Lid, KeyCode::Space, Pad::LeftTrigger2),
-    ("BLOW", "Mikrofon sesi", Action::Blow, KeyCode::KeyM, Pad::RightThumb),
-    ("PEN", "Kalem", Action::Press, KeyCode::KeyC, Pad::RightTrigger2),
-    ("FINGER", "İkinci parmak", Action::Pin, KeyCode::KeyV, Pad::LeftThumb),
+/// held like a book, so the key "up" presses "right". The last two have no button
+/// at first, since the game uses all of them.
+const LIST : [(&str, &str, Action, KeyCode, Option<Pad>); ACTIONS] = [
+    ("A", "A", Action::Button(1 << 0), KeyCode::KeyF, Some(Pad::South)),
+    ("B", "B", Action::Button(1 << 1), KeyCode::KeyZ, Some(Pad::East)),
+    ("X", "X", Action::Button(1 << 10), KeyCode::KeyX, Some(Pad::West)),
+    ("Y", "Y", Action::Button(1 << 11), KeyCode::KeyY, Some(Pad::North)),
+    ("L", "L", Action::Button(1 << 9), KeyCode::KeyQ, Some(Pad::LeftTrigger)),
+    ("R", "R", Action::Button(1 << 8), KeyCode::KeyE, Some(Pad::RightTrigger)),
+    ("START", "START", Action::Button(1 << 3), KeyCode::Enter, Some(Pad::Start)),
+    ("SELECT", "SELECT", Action::Button(1 << 2), KeyCode::ShiftLeft, Some(Pad::Select)),
+    ("FAST", "Hızlandır", Action::Fast, KeyCode::Tab, None),
+    ("UP", "Yukarı", Action::Button(1 << 4), KeyCode::ArrowUp, Some(Pad::DPadUp)),
+    ("DOWN", "Aşağı", Action::Button(1 << 5), KeyCode::ArrowDown, Some(Pad::DPadDown)),
+    ("LEFT", "Sol", Action::Button(1 << 6), KeyCode::ArrowLeft, Some(Pad::DPadLeft)),
+    ("RIGHT", "Sağ", Action::Button(1 << 7), KeyCode::ArrowRight, Some(Pad::DPadRight)),
+    ("LID", "Kapağı kapat", Action::Lid, KeyCode::Space, Some(Pad::LeftTrigger2)),
+    ("BLOW", "Mikrofon sesi", Action::Blow, KeyCode::KeyM, Some(Pad::RightThumb)),
+    ("PEN", "Kalem", Action::Press, KeyCode::KeyC, Some(Pad::RightTrigger2)),
+    ("FINGER", "İkinci parmak", Action::Pin, KeyCode::KeyV, Some(Pad::LeftThumb)),
+    ("LOG", "Konuşma geçmişi", Action::Log, KeyCode::KeyH, None),
 ];
 
 /// These keys walk like the arrows, as long as the player does not choose them for
 /// something else. The numbers are places in `LIST`.
-const ALSO : [(KeyCode, usize); 4] = [(KeyCode::KeyW, 8), (KeyCode::KeyS, 9), (KeyCode::KeyA, 10), (KeyCode::KeyD, 11)];
+const ALSO : [(KeyCode, usize); 4] = [(KeyCode::KeyW, 9), (KeyCode::KeyS, 10), (KeyCode::KeyA, 11), (KeyCode::KeyD, 12)];
 
 /// The first keys up to version 0.1.2, where they were different. A file from
 /// then has them all, also if the player never chose one.
@@ -59,24 +66,25 @@ const OLD_KEYS : [(usize, KeyCode); 4] = [(0, KeyCode::KeyX), (2, KeyCode::KeyS)
 const LAYOUT : &str = "LAYOUT = 2\n";
 
 /// The lines of the file for the other settings. Older versions had SMOOTH and
-/// SHARP instead of the first three; these are not read, so that everybody begins
-/// with the new defaults.
+/// SHARP instead of the first three, and version 0.1.7 had GAP; these are not
+/// read, so that everybody begins with the new defaults.
 const SOFT : &str = "TEXTURES";
 const SHARP : &str = "DRAWINGS";
 const TEXT : &str = "TEXT";
 const FULL : &str = "FULLSCREEN";
-const GAP : &str = "GAP";
+const GAP : &str = "PAGE_GAP";
 const VOLUME : &str = "VOLUME";
 const LANGUAGE : &str = "LANGUAGE";
-/// The width of the gap between the two pages at first, in pixels of the console:
-/// a thin line.
+/// A gap between the two pages that is not wider, in pixels of the console, is
+/// drawn as a line.
 pub const THIN_GAP : u8 = 4;
 /// The game places a picture that covers both pages 256 pixels apart, not 192,
 /// and never draws the part behind the hinge of the console. Such pictures line
-/// up with this gap.
+/// up with this gap, which is the first one.
 pub const HINGE : u8 = 64;
 /// Begins the lines for the gamepad.
 const PAD : &str = "PAD ";
+const NO_PAD : &str = "None";
 
 /// The keys that can be chosen. Those with one character are labeled with what
 /// they type on the keyboard of the player, the character here is only the one
@@ -143,6 +151,8 @@ fn in_english(name : &'static str) -> &'static str {
         "Mikrofon sesi" => "Mic sound",
         "Kalem" => "Pen",
         "İkinci parmak" => "Second finger",
+        "Hızlandır" => "Fast forward",
+        "Konuşma geçmişi" => "Past dialogue",
         "Boşluk" => "Space",
         "Geri silme" => "Backspace",
         "Sol Shift" => "Left Shift",
@@ -205,7 +215,8 @@ pub fn name(action : usize) -> &'static str {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     keys : [Key; ACTIONS],
-    pads : [Pad; ACTIONS],
+    /// None: the gamepad cannot do it.
+    pads : [Option<Pad>; ACTIONS],
     /// Whether the pixels of textures in 3D scenes are mixed or stay squares.
     pub soft : bool,
     /// Whether 2D pictures, like the people, have smooth lines or square pixels.
@@ -231,7 +242,7 @@ impl Default for Settings {
             sharp : true,
             text : false,
             full : false,
-            gap : THIN_GAP,
+            gap : HINGE,
             volume : 100,
             english : language::is_english(),
         }
@@ -239,7 +250,7 @@ impl Default for Settings {
 }
 
 /// Gives an action something else. An action that had it gets the old one in
-/// return, so that nothing does two things and nothing is missing.
+/// return, so that nothing does two things and nothing gets lost.
 fn give<T : Copy>(all : &mut [T; ACTIONS], action : usize, new : T, same : impl Fn(T, T) -> bool) {
     let old = std::mem::replace(&mut all[action], new);
     let other = (0..ACTIONS).find(|&n| n != action && same(all[n], new));
@@ -262,17 +273,18 @@ impl Settings {
 
     /// The name of the button of an action.
     pub fn pad(&self, action : usize) -> &'static str {
-        PADS.iter().find(|(pad, _)| *pad == self.pads[action]).map_or("?", |(_, label)| translated(label))
+        let Some(chosen) = self.pads[action] else { return "-" };
+        PADS.iter().find(|(pad, _)| *pad == chosen).map_or("?", |(_, label)| translated(label))
     }
 
     /// The button has to be one of `PADS`.
     pub fn set_pad(&mut self, action : usize, pad : Pad) {
-        give(&mut self.pads, action, pad, |a, b| a == b);
+        give(&mut self.pads, action, Some(pad), |a, b| a == b);
     }
 
     /// What a button of the gamepad does.
     pub fn pad_action(&self, pad : Pad) -> Option<Action> {
-        self.pads.iter().position(|other| *other == pad).map(|n| LIST[n].2)
+        self.pads.iter().position(|other| *other == Some(pad)).map(|n| LIST[n].2)
     }
 
     /// What a key does.
@@ -292,7 +304,7 @@ impl Settings {
     }
 
     /// Lines like `A = KeyX X`: action, place of the key, letter on the key.
-    /// And `PAD A = South` for the gamepad.
+    /// And `PAD A = South` for the gamepad, or `None`.
     fn read(text : &str) -> Settings {
         let mut settings = Settings::default();
         if !text.contains(LAYOUT.trim_end()) {
@@ -315,6 +327,9 @@ impl Settings {
                 _ => {}
             }
             if let Some(name) = name.strip_prefix(PAD) {
+                if word == NO_PAD {
+                    number(name).into_iter().for_each(|action| settings.pads[action] = None);
+                }
                 let pad = PADS.iter().find(|(pad, _)| format!("{pad:?}") == word);
                 number(name).zip(pad).into_iter().for_each(|(action, (pad, _))| settings.set_pad(action, *pad));
                 continue;
@@ -338,7 +353,7 @@ impl Settings {
             let letter = key.letter.map(|letter| format!(" {letter}")).unwrap_or_default();
             format!("{name} = {:?}{letter}\n", key.code)
         });
-        let pads = LIST.iter().zip(&self.pads).map(|((name, ..), pad)| format!("{PAD}{name} = {pad:?}\n"));
+        let pads = LIST.iter().zip(&self.pads).map(|((name, ..), pad)| format!("{PAD}{name} = {}\n", pad.map_or(NO_PAD.into(), |pad| format!("{pad:?}"))));
         let [soft, sharp, text, full] = [self.soft, self.sharp, self.text, self.full].map(|on| if on { "yes" } else { "no" });
         let language = if self.english { "en" } else { "tr" };
         let rest = format!("{SOFT} = {soft}\n{SHARP} = {sharp}\n{TEXT} = {text}\n{FULL} = {full}\n{GAP} = {}\n{VOLUME} = {}\n{LANGUAGE} = {language}\n", self.gap, self.volume);
@@ -416,7 +431,7 @@ mod tests {
         settings.set_pad(3, Pad::East);
         settings.set_key(3, Key::new(KeyCode::Quote, Some('i')).unwrap());
         settings.set_key(0, Key::new(KeyCode::ArrowUp, None).unwrap());
-        settings.set_key(12, Key::new(KeyCode::KeyX, Some('x')).unwrap());
+        settings.set_key(13, Key::new(KeyCode::KeyX, Some('x')).unwrap());
         settings.set_key(5, Key::new(KeyCode::Equal, Some('=')).unwrap());
         assert_eq!(Settings::read(&settings.write()), settings);
         assert_eq!(Settings::read(""), Settings::default());
@@ -425,9 +440,9 @@ mod tests {
         assert_eq!(codes(&odd)[..4], [KeyCode::KeyX, KeyCode::KeyZ, KeyCode::KeyA, KeyCode::KeyG]);
         assert!(!odd.soft && odd.sharp && !odd.text && !odd.full && odd.volume == 100);
         let odd = Settings::read("VOLUME = 101\nPAD A = Mode\nPAD C = South\nPAD B = South\n");
-        assert_eq!((odd.volume, odd.pads[..2].to_vec()), (100, vec![Pad::East, Pad::South]));
+        assert_eq!((odd.volume, odd.pads[..2].to_vec()), (100, vec![Some(Pad::East), Some(Pad::South)]));
         assert_eq!(Settings::read("VOLUME = -1\n").volume, 100);
-        assert_eq!(["", "GAP = 65", "GAP = x"].map(|text| Settings::read(text).gap), [THIN_GAP, HINGE, THIN_GAP]);
+        assert_eq!(["", "PAGE_GAP = 5", "PAGE_GAP = 65", "PAGE_GAP = x", "GAP = 4"].map(|text| Settings::read(text).gap), [HINGE, 5, HINGE, HINGE, HINGE]);
         assert_eq!(["en", "tr", "auto"].map(|word| Settings::read(&format!("LANGUAGE = {word}")).english), [true, false, false]);
     }
 
@@ -436,14 +451,20 @@ mod tests {
     #[test]
     fn gamepad() {
         let mut settings = Settings::default();
-        for (n, pad) in settings.pads.into_iter().enumerate() {
+        for (n, pad) in settings.pads.into_iter().enumerate().filter(|(_, pad)| pad.is_some()) {
             assert!(settings.pad(n) != "?");
             assert_eq!(settings.pads.iter().position(|other| *other == pad), Some(n));
         }
+        assert_eq!(settings.pads.iter().filter(|pad| pad.is_none()).count(), ACTIONS - PADS.len());
         assert!(matches!(settings.pad_action(Pad::South), Some(Action::Button(1))));
         assert!(settings.pad_action(Pad::Mode).is_none());
         settings.set_pad(0, Pad::East);
         assert_eq!([0, 1].map(|n| settings.pad(n)), ["B / Daire", "A / Çarpı"]);
+        // An action without a button takes one away, and that is kept
+        settings.set_pad(8, Pad::North);
+        assert_eq!([3, 8].map(|n| settings.pad(n)), ["-", "Y / Üçgen"]);
+        assert!(matches!(settings.pad_action(Pad::North), Some(Action::Fast)));
+        assert_eq!(Settings::read(&settings.write()), settings);
     }
 
     /// Keys are labeled with what the keyboard of the player types.

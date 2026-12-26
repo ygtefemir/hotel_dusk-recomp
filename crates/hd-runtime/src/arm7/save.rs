@@ -8,7 +8,8 @@ use super::Reply;
 use crate::Memory;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const CHANNEL : u32 = 11;
 
@@ -37,10 +38,19 @@ const DONE : u32 = 0;
 /// number of times.
 const FAILED : u32 = 4;
 
+/// The game writes a save in many parts. After a pause like this the next part
+/// belongs to another one.
+const PAUSE : Duration = Duration::from_secs(10);
+/// So many copies of older files are kept.
+const COPIES : usize = 20;
+
 pub struct Save {
     data : Vec<u8>,
     /// Without a file the data is lost at the end.
     path : Option<PathBuf>,
+    /// The folder for copies of the file, made before the game changes it.
+    copies : Option<PathBuf>,
+    last_write : Option<Instant>,
     /// The next message is the address of the request block.
     block_follows : bool,
     /// The game describes its requests here.
@@ -49,7 +59,7 @@ pub struct Save {
 
 impl Default for Save {
     fn default() -> Save {
-        Save { data : vec![ERASED; SIZE], path : None, block_follows : false, block : None }
+        Save { data : vec![ERASED; SIZE], path : None, copies : None, last_write : None, block_follows : false, block : None }
     }
 }
 
@@ -69,9 +79,28 @@ impl Save {
         Ok(save)
     }
 
+    /// Keeps copies of older files in this folder, which is made when it is
+    /// needed.
+    pub fn with_copies(self, folder : PathBuf) -> Save {
+        Save { copies : Some(folder), ..self }
+    }
+
+    /// Before the game begins to write a new save over the old file.
+    fn copy_old(&mut self) {
+        let is_new = self.last_write.is_none_or(|last| last.elapsed() > PAUSE);
+        self.last_write = Some(Instant::now());
+        // The new save counts more than the copy of the old one
+        if is_new && let (Some(path), Some(folder)) = (&self.path, &self.copies)
+            && let Err(e) = copy(path, folder, &chrono::Local::now().format("%Y-%m-%d %H.%M.%S").to_string())
+        {
+            eprintln!("eski kayıt yedeklenemedi: {e}");
+        }
+    }
+
     /// Changes the chip and the file. If the file fails, so that nothing would
     /// be saved, the chip stays as it was.
     fn write(&mut self, at : usize, bytes : &[u8]) -> io::Result<()> {
+        self.copy_old();
         let mut new = self.data.clone();
         new[at..at + bytes.len()].copy_from_slice(bytes);
         if let Some(path) = &self.path {
@@ -86,6 +115,28 @@ impl Save {
         self.data = new;
         Ok(())
     }
+}
+
+/// Copies the file to `folder`, with the time in its name, and removes the
+/// oldest copies. If the newest copy is the same, there is nothing to do.
+fn copy(file : &Path, folder : &Path, time : &str) -> io::Result<()> {
+    let (Some(name), true) = (file.file_stem(), file.exists()) else { return Ok(()) };
+    fs::create_dir_all(folder)?;
+    let start = format!("{} ", name.to_string_lossy());
+    // Only names like the one below, so that nothing else is ever removed
+    let is_copy = |path : &PathBuf| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let time_part = name.strip_prefix(&start).and_then(|rest| rest.strip_suffix(".sav"));
+        time_part.is_some_and(|part| part.len() == time.len() && part.bytes().all(|b| b.is_ascii_digit() || b"-. ".contains(&b)))
+    };
+    let mut copies : Vec<PathBuf> = fs::read_dir(folder)?.filter_map(|entry| Some(entry.ok()?.path())).filter(is_copy).collect();
+    copies.sort();
+    let old = fs::read(file)?;
+    if copies.last().is_some_and(|last| fs::read(last).is_ok_and(|last| last == old)) {
+        return Ok(());
+    }
+    fs::write(folder.join(format!("{start}{time}.sav")), old)?;
+    copies.iter().take((copies.len() + 1).saturating_sub(COPIES)).try_for_each(fs::remove_file)
 }
 
 /// Carries out a request and leaves the result in the request block.
@@ -225,6 +276,50 @@ mod tests {
         let mut mem = memory(Save::open(path).unwrap());
         assert_eq!(request(&mut mem, WRITE, BUFFER, 0), FAILED);
         assert_eq!(request(&mut mem, VERIFY, BUFFER, 0), FAILED);
+    }
+
+    /// The old file is copied once for all parts of a save, and not at all if
+    /// there is none yet or it is the same as the last copy.
+    #[test]
+    fn copies_of_older_saves() {
+        let path = file("copies");
+        let folder = path.with_extension("copies");
+        let _ = fs::remove_dir_all(&folder);
+        let count = || fs::read_dir(&folder).map_or(0, |files| files.count());
+        let mut save = Save::open(path.clone()).unwrap().with_copies(folder.clone());
+        save.write(0, &[1]).unwrap();
+        assert_eq!(count(), 0);
+        save.last_write = None; // as after a pause
+        (2..5).for_each(|n| save.write(n, &[2]).unwrap());
+        assert_eq!(count(), 1);
+        let copy = fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(copy).unwrap()[..3], [1, ERASED, ERASED]);
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Only the newest copies stay. Files with other names are left alone.
+    #[test]
+    fn old_copies_go() {
+        let path = file("many");
+        let folder = path.with_extension("copies");
+        let _ = fs::remove_dir_all(&folder);
+        let name = path.file_stem().unwrap().to_str().unwrap().to_string();
+        let time = |n : usize| format!("2026-12-26 10.00.{n:02}");
+        for n in 0..COPIES + 5 {
+            fs::write(&path, [n as u8]).unwrap();
+            copy(&path, &folder, &time(n)).unwrap();
+            copy(&path, &folder, &time(99)).unwrap(); // the same again
+            if n == 0 {
+                ["other 2026-12-26 10.00.00.sav", &format!("{name} my own.sav")].iter().for_each(|other| fs::write(folder.join(other), "x").unwrap());
+            }
+        }
+        let mut names : Vec<String> = fs::read_dir(&folder).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names.len(), COPIES + 2);
+        assert_eq!(names[0], format!("{name} {}.sav", time(5)));
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     /// A file of another size may be something else, so it is not touched.

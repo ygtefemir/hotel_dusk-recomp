@@ -9,12 +9,13 @@ use crate::controls::{Action, HINGE, Settings, THIN_GAP};
 use crate::menu::Menu;
 use crate::pad;
 use crate::screen::{Place, Screen};
-use crate::speaker::Volume;
+use crate::speaker::Control;
 use gilrs::Button as Pad;
+use hd_runtime::dialogue::Log;
 use hd_runtime::gpu::Painter;
 use hd_runtime::puzzle::SkipButton;
 use hd_runtime::{language, say};
-use hd_runtime::video::{HEIGHT, Input, Output, Pen, Screens, Shown, WIDTH};
+use hd_runtime::video::{FAST, HEIGHT, Input, Output, Pen, Screens, Shown, WIDTH};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex};
@@ -135,12 +136,13 @@ impl Drop for End {
 
 /// Opens the window and runs `game` with the output for its pictures and the
 /// painter for its 3D scenes. Ends the program when the window is closed. The
-/// settings of the player are in the file `path`; the speakers follow `volume`,
-/// and the menu presses `skip`.
+/// settings of the player are in the file `path`; the speakers follow `control`,
+/// and the menu presses `skip` and shows the `log`.
 pub fn run(
     path : PathBuf,
-    volume : Volume,
+    control : Arc<Control>,
     skip : Arc<SkipButton>,
+    log : Log,
     game : impl FnOnce(Output, Painter) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     let events = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
@@ -166,8 +168,9 @@ pub fn run(
         shared,
         settings,
         path,
-        volume,
+        control,
         skip,
+        log,
         start : Some(Box::new(start)),
         game : None,
         open : None,
@@ -197,8 +200,9 @@ struct Book {
     settings : Settings,
     /// The file of the settings.
     path : PathBuf,
-    volume : Volume,
+    control : Arc<Control>,
     skip : Arc<SkipButton>,
+    log : Log,
     /// Starts the game, as soon as the window is open.
     start : Option<Box<dyn FnOnce(Painter) -> Game>>,
     game : Option<Game>,
@@ -227,8 +231,8 @@ impl ApplicationHandler<Event> for Book {
     fn resumed(&mut self, events : &ActiveEventLoop) {
         match open(events, self.settings.gap) {
             Ok((window, screen, painter)) => {
-                apply(&self.settings, &window, &screen, &self.volume);
-                let menu = Menu::new(&window, self.skip.clone());
+                apply(&self.settings, &window, &screen, &self.control);
+                let menu = Menu::new(&window, self.skip.clone(), self.log.clone());
                 self.open = Some((window, screen, menu));
                 self.game = self.start.take().map(|start| start(painter));
                 self.open.iter().for_each(|(window, ..)| window.request_redraw());
@@ -265,6 +269,7 @@ impl ApplicationHandler<Event> for Book {
     fn window_event(&mut self, events : &ActiveEventLoop, _ : WindowId, event : WindowEvent) {
         let Some((window, screen, menu)) = &mut self.open else { return };
         let (was_open, old) = (menu.is_open, self.settings.clone());
+        let is_for_menu = menu.takes_key();
         menu.event(window, &event, &mut self.settings);
         match event {
             WindowEvent::CloseRequested => events.exit(),
@@ -282,7 +287,8 @@ impl ApplicationHandler<Event> for Book {
                 }
                 let drawing = match menu.is_open {
                     true => Some(menu.draw(window, &mut self.settings)),
-                    false => self.is_dark.then(|| menu.note(window, &say!("Oyun hazırlanıyor...", "Getting the game ready..."))),
+                    false if self.is_dark => Some(menu.note(window, &say!("Oyun hazırlanıyor...", "Getting the game ready..."))),
+                    false => menu.hint(window),
                 };
                 if let Err(error) = screen.show(drawing) {
                     self.result = Err(error);
@@ -317,6 +323,9 @@ impl ApplicationHandler<Event> for Book {
                     self.settings.full ^= fills;
                     if code == MENU && key.state.is_pressed() {
                         menu.set_open(!menu.is_open);
+                    }
+                    if key.state.is_pressed() && !is_for_menu && matches!(self.settings.action(code), Some(Action::Log)) {
+                        menu.toggle_log();
                     }
                 }
             }
@@ -357,6 +366,8 @@ impl Book {
             }
             if PAD_MENU.contains(&pad) && PAD_MENU.iter().all(|pad| held.contains(pad)) || menu.is_open && pad == Pad::East {
                 menu.set_open(!menu.is_open);
+            } else if matches!(self.settings.pad_action(pad), Some(Action::Log)) {
+                menu.toggle_log();
             }
         }
         let clicks = |pads : &[Pad]| pads.contains(&Pad::South);
@@ -379,7 +390,7 @@ impl Book {
         let Some((window, screen, menu)) = &mut self.open else { return };
         if self.settings != old {
             language::set(self.settings.english);
-            apply(&self.settings, window, screen, &self.volume);
+            apply(&self.settings, window, screen, &self.control);
             menu.set_error(self.settings.save(&self.path).err());
         }
         if self.settings.gap != old.gap {
@@ -406,14 +417,15 @@ impl Book {
         let mut shared = self.shared.0.lock().unwrap();
         shared.input = Input { pen, ..input(&held) };
         shared.paused = menu.is_open;
+        self.control.fast.store(shared.input.fast, Relaxed);
         self.shared.1.notify_one();
     }
 }
 
 /// Does what the settings say, apart from the controls.
-fn apply(settings : &Settings, window : &Window, screen : &Screen, volume : &Volume) {
+fn apply(settings : &Settings, window : &Window, screen : &Screen, control : &Control) {
     screen.set_smooth(settings.soft, settings.sharp, settings.text);
-    volume.store(settings.volume, Relaxed);
+    control.volume.store(settings.volume, Relaxed);
     if window.fullscreen().is_some() != settings.full {
         // On the monitor where the window is
         window.set_fullscreen(settings.full.then_some(Fullscreen::Borderless(None)));
@@ -447,7 +459,8 @@ fn input(held : &[Action]) -> Input {
             Action::Button(button) => input.buttons |= button,
             Action::Lid => input.lid_closed = true,
             Action::Blow => input.blowing = true,
-            Action::Press | Action::Pin => {}
+            Action::Fast => input.fast = true,
+            Action::Press | Action::Pin | Action::Log => {}
         }
     }
     input
@@ -512,7 +525,8 @@ fn in_book(at : PhysicalPosition<f64>, place : Place) -> (f32, f32) {
 fn output(shared : Link, tell : impl Fn() + Send + 'static) -> Output {
     let mut next = Instant::now();
     Box::new(move |screens| {
-        next += FRAME_TIME;
+        let is_fast = shared.0.lock().unwrap().input.fast;
+        next += if is_fast { FRAME_TIME / FAST } else { FRAME_TIME };
         let now = Instant::now();
         if now > next + MAX_LATE {
             next = now;
@@ -682,6 +696,17 @@ mod tests {
         assert!(start.elapsed() >= 5 * FRAME_TIME);
         let picture = book(&shared.0.lock().unwrap().screens.take().unwrap(), 0);
         assert_eq!([picture[PAGE_WIDTH - 1], picture[PAGE_WIDTH]], [1, 2].map(shown));
+    }
+
+    /// Faster while the player wants it, but not as fast as the PC can.
+    #[test]
+    fn faster() {
+        let shared = link(Input { fast : true, ..Input::default() }, false);
+        let mut output = output(shared, || ());
+        let screens = [1, 2].map(|color| vec![shown(color); WIDTH * HEIGHT]);
+        let start = Instant::now();
+        (0..13).for_each(|_| _ = output(&screens));
+        assert!((4 * FRAME_TIME..9 * FRAME_TIME).contains(&start.elapsed()), "{:?}", start.elapsed());
     }
 
     /// The size fields of the file are right.

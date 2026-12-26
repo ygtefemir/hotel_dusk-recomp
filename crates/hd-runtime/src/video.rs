@@ -12,6 +12,10 @@ use crate::vram::{Area, Vram};
 pub const WIDTH : usize = 256;
 pub const HEIGHT : usize = 192;
 
+/// So many times as fast as the console the game runs at most, while the player
+/// wants it. Then only one of so many pictures is drawn.
+pub const FAST : u32 = 3;
+
 /// Where the player touches the lower screen, in pixels.
 pub type Pen = Option<(u8, u8)>;
 
@@ -25,6 +29,8 @@ pub struct Input {
     pub lid_closed : bool,
     /// Into the microphone.
     pub blowing : bool,
+    /// The game shall run faster than the console.
+    pub fast : bool,
 }
 
 /// A pixel of a finished screen. `color` alone is the picture of the DS, unless
@@ -59,6 +65,10 @@ pub struct Video {
     letters : [Vec<Option<Letter>>; 2],
     /// DISPCAPCNT while the picture is being captured.
     capture : Option<u32>,
+    /// Nobody will see this picture: `screens` keeps the last one.
+    skipped : bool,
+    /// Pictures since the last one that was drawn.
+    since_drawn : u32,
 }
 
 impl Default for Video {
@@ -73,6 +83,8 @@ impl Default for Video {
             origins : Origins::default(),
             letters : Default::default(),
             capture : None,
+            skipped : false,
+            since_drawn : 0,
         }
     }
 }
@@ -112,20 +124,29 @@ pub fn line_started(mem : &mut Memory, line : usize) {
         if line == 0 {
             mem.io.reload_references();
             finish_scene(mem);
+            let video = &mut mem.video;
+            video.skipped = video.input.fast && video.since_drawn + 1 < FAST;
+            video.since_drawn = if video.skipped { video.since_drawn + 1 } else { 0 };
             find_letters(mem);
         }
         let a_is_upper = mem.io.get(POWCNT1) >> 15 == 1;
         let has_power = mem.io.get(POWCNT1) & 1 == 1;
         let mut screens = std::mem::take(&mut mem.video.screens);
         for engine in 0..2 {
+            // What the game captures it also needs in a skipped picture
+            if mem.video.skipped && (engine == 1 || mem.video.capture.is_none()) {
+                continue;
+            }
             let view = view(mem, engine, line);
             let picture = view.compose(true);
-            let screen = if (engine == 0) == a_is_upper { 0 } else { 1 };
-            let shown = &mut screens[screen][line * WIDTH..][..WIDTH];
-            if has_power && mem.arm7.power.is_lit(screen) {
-                view.show(&picture, shown);
-            } else {
-                shown.fill(Shown::default());
+            if !mem.video.skipped {
+                let screen = if (engine == 0) == a_is_upper { 0 } else { 1 };
+                let shown = &mut screens[screen][line * WIDTH..][..WIDTH];
+                if has_power && mem.arm7.power.is_lit(screen) {
+                    view.show(&picture, shown);
+                } else {
+                    shown.fill(Shown::default());
+                }
             }
             if engine == 0 && let Some(control) = mem.video.capture {
                 let stored = if fades_twice(mem) { view.compose(false) } else { picture };
@@ -1245,6 +1266,26 @@ mod tests {
         assert_eq!(mem.read32(DISPCAPCNT), 0x0032_0010);
         mem.write16(BASE + BG_SCROLL, 0x1FF);
         assert_eq!(line(&mem, 0, 2), ".R");
+    }
+
+    /// While the game is fast the player sees one picture of `FAST`, but the
+    /// game gets every picture that it captures.
+    #[test]
+    fn skipped_pictures() {
+        let mut mem = memory(0);
+        mem.write8(0x0400_0242, 0x80);
+        mem.video.output = Some(Box::new(|_| Input { fast : true, ..Input::default() }));
+        let mut seen = Vec::new();
+        for color in 1..=7 {
+            mem.write16(0x0500_0000, color);
+            mem.write32(DISPCAPCNT, 0x8032_0010);
+            (0..263).for_each(|line| line_started(&mut mem, line));
+            assert_eq!([0, 191].map(|line| mem.read16(0x0684_0000 + line * 512)), [OPAQUE | color; 2]);
+            seen.push([0, 191].map(|line| mem.video.screens[1][line * WIDTH].color));
+        }
+        let new = seen.windows(2).map(|two| two[0] != two[1]).collect::<Vec<_>>();
+        assert_eq!(new, [false, false, true, false, false, true]);
+        assert!(seen.iter().all(|[first, last]| first == last));
     }
 
     /// A stored picture still knows its place in the scene when engine B shows

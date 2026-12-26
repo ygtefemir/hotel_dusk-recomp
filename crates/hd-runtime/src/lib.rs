@@ -4,6 +4,7 @@ mod arm7;
 mod camera;
 mod card;
 mod cpu;
+pub mod dialogue;
 mod dispatch;
 mod dma;
 mod geometry;
