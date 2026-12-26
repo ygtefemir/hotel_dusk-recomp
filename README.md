@@ -10,6 +10,16 @@ compiled for the PC, and a runtime written in Rust does what the console did.
 game is translated on your own PC. This project is not connected with Nintendo
 or Cing.
 
+## What it adds
+
+- Sharper people and drawings, and 3D scenes in the size of the window
+- **Fast forward**, up to three times the usual speed
+- **Past dialogue**: read again what people said
+- **Copies of your saved games**, made before the game saves over the old one
+- **Patches**: put a translation into a folder, your ROM file stays as it is
+- Keyboard, mouse and gamepad, with keys you can change, and full screen
+- A button that skips a puzzle if you are stuck
+
 ## How to play
 
 1. You need the **European version** of the game as an `.nds` or `.zip` file. Its
@@ -33,13 +43,16 @@ the right page.
 | START, SELECT | Enter, left Shift | Start, Select |
 | Close the lid | Space | LT |
 | Mic sound (blowing) | M | R3 |
+| Fast forward | hold Tab | choose a button in the menu |
+| Past dialogue | H | choose a button, or open it from the menu |
 | Menu | F1 | Start and Select together |
 | Full screen | F11 or Alt+Enter | in the menu |
 
 The game is played with the pen. The D-pad walks, and A or R go on in a text.
 B, X, Y and L are not used if you play right-handed.
 
-Keys, picture, sound and language can be changed in the menu.
+Keys, picture, sound and language can be changed in the menu. The game says at the
+start how it opens.
 
 ![The F1 menu: keys, picture, gap between the pages, volume and language](docs/images/menu.png)
 
@@ -59,7 +72,28 @@ Keys, picture, sound and language can be changed in the menu.
 - **Stuck?** While a puzzle is open, the F1 menu has the button "Skip this
   puzzle". The story goes on as if you had solved it.
 
-Saved games and settings are in the folder `data` next to the program.
+### Fast forward and past dialogue
+
+Hold Tab and the game runs up to three times as fast, music included. How fast it
+gets depends on your PC.
+
+Press H to read the last 300 things that were said, and who said them. Thoughts
+are in italics. The game waits while the list is open.
+
+![The list of past dialogue over a talk between Hyde and Dunning](docs/images/dialogue.jpg)
+
+### Saved games and patches
+
+Everything of yours is in the folder `data` next to the program: the saved games
+and the settings, and two folders.
+
+- **`backups`** has copies of your older saved games. The program makes one
+  before the game saves over the old file, and keeps the last 20. To go back to
+  one, close the game, copy the file into `data` and give it the name of the
+  `.sav` file there.
+- **`patches`** is for translations and other changes. Put `.bps` or `.ips`
+  files into it and start the game. They are used in the order of their names,
+  and your ROM file stays as it is. To play without a patch, take it out again.
 
 ## What is different from the console
 
@@ -70,10 +104,10 @@ Saved games and settings are in the folder `data` next to the program.
   for it gets a simpler method by itself.
 - The F1 menu has a switch for that ("Sharpen people and drawings"), and two more
   that are off at first: smooth text, and smooth textures in the 3D scenes.
-- The gap between the two pages can be changed in the F1 menu, from 0 to 64. A few
-  pictures cover both pages; with 64, the hinge of the console, they line up.
+- The gap between the two pages is as wide as the hinge of the console, so that the
+  pictures that cover both pages line up. The F1 menu makes it narrower.
 - The camera stands still where it shook a little on the console.
-- The text, the puzzles and the speed are the same.
+- The text, the puzzles and the usual speed are the same.
 
 The reception desk, with the default settings:
 
