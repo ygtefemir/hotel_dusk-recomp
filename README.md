@@ -177,6 +177,13 @@ The same picture without and with the sharper drawings, enlarged from a window o
 | --- | --- |
 | ![Hyde's face with visible pixels](docs/images/drawings-off.png) | ![Hyde's face with smooth lines](docs/images/drawings-on.png) |
 
+## Last Window
+
+The sequel, *Last Window: The Secret of Cape West*, does not run in this program.
+There is a [fork by olivergrosche](https://github.com/olivergrosche/hotel-dusk-last-window-recomp)
+that plays both games on Windows and Android. It is a project of its own, so please
+report problems with it there.
+
 ## Building it
 
 You need Rust and, for the way below, the C compiler of Visual Studio.
