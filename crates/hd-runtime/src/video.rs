@@ -142,6 +142,18 @@ pub fn line_started(mem : &mut Memory, line : usize) {
     }
 }
 
+/// Whether each picture is mixed with all the ones before it: half of the new
+/// one, and half of the bank that it goes to and that is on the screen, by the
+/// upper half of DISPCNT. The game does so where the player walks. The camera
+/// moves by half a pixel to and fro, so on the DS that makes edges smooth. The
+/// graphics card smooths them itself, and `camera` stands still for it; then all
+/// that is left would be a trail behind everything that moves.
+fn mixes_scenes(control : u32, shown : u16) -> bool {
+    let bits = |shift : u32, mask : u32| control >> shift & mask;
+    let is_same_bank = shown & 3 == 2 && shown as u32 >> 2 & 3 == bits(16, 3) && bits(18, 3) == bits(26, 3);
+    bits(29, 3) >= 2 && bits(25, 1) == 0 && is_same_bank && (bits(0, 0x1F), bits(8, 0x1F)) == (8, 8)
+}
+
 /// Whether both engines make their picture brighter or darker by the same
 /// amount. The game shows one page live and the other from the picture stored
 /// a frame before, and swaps them all the time. In a fade the stored one would
@@ -179,6 +191,8 @@ pub fn capture_line(artist : &mut Artist, control : u32, line : usize, picture :
     if bits(29, 3) != 0 && bits(25, 1) == 1 {
         artist.note("ana bellekten resim yakalama");
     }
+    let shown_bank = artist.registers.get(BASE + DISPCNT + 2);
+    let kind = if artist.has_painter() && mixes_scenes(control, shown_bank) { 0 } else { bits(29, 3) };
     for (x, shown) in picture.iter().enumerate().take(width) {
         // The color, and whether the pixel is visible
         let first = || match (bits(24, 1), artist.scene.get(line * WIDTH + x)) {
@@ -194,7 +208,7 @@ pub fn capture_line(artist : &mut Artist, control : u32, line : usize, picture :
             let value = artist.vram.read16(Area::Plain, at);
             (Tone { color : rgb(value), origin : artist.origins.find(at, value) }, value & OPAQUE != 0)
         };
-        let (tone, visible) = match bits(29, 3) {
+        let (tone, visible) = match kind {
             0 => first(),
             1 => second(),
             _ => {
@@ -1326,6 +1340,32 @@ mod tests {
         assert_eq!(mem.read32(DISPCAPCNT), 0x0032_0010);
         mem.write16(BASE + BG_SCROLL, 0x1FF);
         assert_eq!(line(&mut mem, 0, 2), ".R");
+    }
+
+    /// While the player walks the game mixes each picture with the one before. With
+    /// the graphics card only the new one is stored. Other mixtures stay.
+    #[test]
+    fn no_trail_with_the_graphics_card() {
+        let mut painter = crate::gpu::tests::painter();
+        for has_card in [false, painter.is_some()] {
+            let mut mem = memory(0);
+            mem.video.studio.set_painter(if has_card { painter.take() } else { None });
+            mem.write8(0x0400_0242, 0x80);
+            mem.write32(BASE + DISPCNT, 2 << 16 | 2 << 18);
+            mem.write16(0x0500_0000, 0x1F);
+            mem.video.player = Some(Box::new(Input::default));
+            let mut stored = |factors : u32| {
+                mem.write16(0x0684_0000, 0xFC00);
+                mem.write32(DISPCAPCNT, 0xC032_0000 | factors);
+                line_started(&mut mem, 0);
+                mem.read16(0x0684_0000)
+            };
+            assert_eq!(stored(0x0808), if has_card { 0x801F } else { 0xBC0F });
+            assert_eq!(stored(0x0C04), 0xDC07);
+            if has_card {
+                *painter = mem.video.studio.take_painter();
+            }
+        }
     }
 
     /// While the game is fast the player sees one picture of `FAST`, but the

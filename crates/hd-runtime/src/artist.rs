@@ -142,6 +142,11 @@ impl Artist {
         }
     }
 
+    /// Whether the graphics card draws the 3D scenes.
+    pub fn has_painter(&self) -> bool {
+        self.painter.is_some()
+    }
+
     fn draw_line(&mut self, line : usize) {
         let a_is_upper = self.registers.power >> 15 == 1;
         let has_power = self.registers.power & 1 == 1;
